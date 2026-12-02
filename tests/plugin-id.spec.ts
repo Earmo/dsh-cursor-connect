@@ -40,9 +40,7 @@ describe('插件身份', () => {
     expect(CURSOR_CONNECT_VERSION).toBe(pkg.version)
   })
 
-  it('DSH peer 停在 0.3 之前，Node 要求 22.19 或 24', () => {
-    expect(pkg.peerDependencies['@deepseek-ai/dsh-llm']).toBe('>=0.1.7-rc.1 <0.3.0-0')
-    expect(pkg.peerDependencies['@deepseek-ai/dsh-settings']).toBe('>=0.1.7-rc.1 <0.3.0-0')
+  it('Node 要求 22.19 或 24，宿主版本兼容性由 package-peers 用例核对', () => {
     expect(pkg.engines.node).toBe('^22.19.0 || >=24')
   })
 

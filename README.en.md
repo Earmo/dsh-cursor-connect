@@ -4,7 +4,7 @@
 
 A DeepSeek Harness (DSH) plugin for using Cursor models through the official `@cursor/sdk`. Sign in with a Cursor account or supply an API key. The plugin does not reverse-engineer Cursor's private protocol or read local sign-in credentials from the Cursor desktop app or CLI. Calls count against your own Cursor subscription.
 
-This version is not yet published to npm; install it from a package you build from source.
+Install a prebuilt package from [GitHub Releases](https://github.com/Earmo/dsh-cursor-connect/releases), or build a package from source. It is not yet published to npm.
 
 ## Features
 
@@ -38,9 +38,17 @@ Unloading the plugin closes chat connections that are still waiting for credenti
 
 ### Requirements
 
-- DSH `>=0.1.7-rc.1 <0.3.0-0`. Development and local regression tests use `0.2.2-rc.3`.
+- DSH `>=0.1.7-rc.1 <0.3.0-0 || >=0.2.2-rc.3 <0.2.3-0`. Development and local regression tests use `0.2.2-rc.3`; prereleases starting at `0.2.2-rc.3` on the same version tuple are explicitly accepted.
 - Node.js: `^22.19.0 || >=24`
 - pnpm: `10.33.2`
+
+### Install from a Release (recommended)
+
+```sh
+dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.9/dsh-cursor-connect-1.1.9.tgz
+```
+
+Restart the DSH process for that profile afterwards. The prebuilt package includes the plugin artifacts; the package manager installs the Cursor SDK and its native platform package.
 
 ### Build and install from source
 

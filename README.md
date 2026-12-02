@@ -4,7 +4,7 @@
 
 DeepSeek Harness（DSH）插件：使用 Cursor 账号登录或 API Key，经官方 `@cursor/sdk` 把 Cursor 模型接入 DSH。插件不逆向 Cursor 的私有协议，也不读取 Cursor 桌面端或 CLI 的本地登录凭据。所有调用都计入你自己的 Cursor 订阅额度。
 
-当前版本还没有发布到 npm，需要从源码打包后安装。
+可从 [GitHub Releases](https://github.com/Earmo/dsh-cursor-connect/releases) 下载预构建包安装，也可从源码打包。当前尚未发布到 npm。
 
 ## 功能概览
 
@@ -38,9 +38,17 @@ Cursor 调用这些工具时，调用先挂起，插件以 `finish_reason: tool_
 
 ### 环境要求
 
-- DSH：`>=0.1.7-rc.1 <0.3.0-0`，开发与本地回归使用 `0.2.2-rc.3`
+- DSH：`>=0.1.7-rc.1 <0.3.0-0 || >=0.2.2-rc.3 <0.2.3-0`，开发与本地回归使用 `0.2.2-rc.3`；显式接受 `0.2.2-rc.3` 起的同版本预发布
 - Node.js：`^22.19.0 || >=24`
 - pnpm：`10.33.2`
+
+### 从 Release 安装（推荐）
+
+```sh
+dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.9/dsh-cursor-connect-1.1.9.tgz
+```
+
+安装完成后重启对应 profile 的 DSH 进程。预构建包已包含插件产物，Cursor SDK 及其平台原生包由包管理器安装。
 
 ### 从源码打包安装
 
