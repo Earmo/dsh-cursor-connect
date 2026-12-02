@@ -1,0 +1,194 @@
+# DSH Cursor Connect
+
+[English](README.en.md)
+
+DeepSeek Harness（DSH）插件：使用 Cursor 账号登录或 API Key，经官方 `@cursor/sdk` 把 Cursor 模型接入 DSH。插件不逆向 Cursor 的私有协议，也不读取 Cursor 桌面端或 CLI 的本地登录凭据。所有调用都计入你自己的 Cursor 订阅额度。
+
+当前版本还没有发布到 npm，需要从源码打包后安装。
+
+## 功能概览
+
+- **Provider 路径**：Cursor 模型出现在 DSH 的模型选择器里（provider `cursor`），正文和思考内容流式输出。模型发起的工具调用交回 DSH 执行，照常经过 DSH 的审批；Cursor 自带的读写、shell 等原生工具不可用。
+- **设置卡片**：使用 Cursor 账号登录或录入 API Key，探测连通性、管理模型（启用、上下文档位、思考档位、其他声明参数、Max 模式、图片输入）。
+- **命令行诊断**：`doctor`、`status`、`logout`、`logout-browser`。
+
+## 效果预览
+
+### 设置页
+
+![Cursor 设置页：认证方式与模型目录](docs/image/setting.png)
+
+### 对话效果
+
+![Cursor 模型对话与图片输入示例](docs/image/chat.png)
+
+## 工作原理
+
+### Provider 路径
+
+DSH 用 OpenAI completions 协议访问插件在 `127.0.0.1` 上开的回环端点。插件用 SDK 在本机创建 Cursor agent，只给它 `mcp` 这一组工具，并且不加载任何本地设置（`settingSources: []`）。DSH 本轮提供的工具加上 `dsh__` 前缀，挂在另一个只监听 `127.0.0.1` 的 MCP 服务上。
+
+Cursor 调用这些工具时，调用先挂起，插件以 `finish_reason: tool_calls` 把这一批调用交给 DSH。DSH 执行（含审批）后把结果带回。如果旧历史未变且满足其余复用条件，同一次运行接着作答。原运行续答时，开启图片输入的模型按调用编号收到本批工具文本和图片，无需重发历史。在支持会话标题栏操作的 DSH 中，Cursor 工具等待审批时，标题栏会显示「停止生成」。点击后，宿主的回合取消信号会立即结束挂起调用，并发起对该 Cursor 运行的取消。挂起接近 SDK 的 60 秒限制或 MCP 连接断开时，插件取消这次运行。认证身份未变且恢复记录有效时，原会话的结果到达后，从当前对话重建（超出上下文预算时裁剪旧回合）并续答，不影响其他仍在等待的会话。插件不修改宿主进程的全局定时器。
+
+满足条件时，多轮对话复用同一个 Cursor agent，只发送新增的用户消息（要求模型、凭据与参数未变，前序历史含已有助手正文从开头匹配，且末尾仅新增一条用户消息）。系统提示词、历史、分支或压缩摘要、模型、凭据或参数变化时，以及连续完成 20 次增量发送之后，会从当前对话重建并按上下文预算裁剪旧回合。细节见[设计说明](docs/DESIGN.md)。
+
+卸载插件时，即使凭据还没返回，也会结束正在等待的对话连接。宿主已接收的凭据写入继续按队列执行。
+
+## 安装
+
+### 环境要求
+
+- DSH：`>=0.1.7-rc.1 <0.3.0-0`，开发与本地回归使用 `0.2.2-rc.3`
+- Node.js：`^22.19.0 || >=24`
+- pnpm：`10.33.2`
+
+### 从源码打包安装
+
+```sh
+pnpm install
+pnpm run check
+pnpm pack
+dsh plugin --profile <profile> add ./dsh-cursor-connect-<version>.tgz
+```
+
+装完重启该 profile 的 DSH 进程。
+
+必须安装打包出的 `.tgz`，不要把源码目录直接交给 `dsh plugin add`：目录会被记成链接，安装器不拉取传递依赖，SDK 的平台原生包（Windows 上是 `@cursor/sdk-win32-x64`）就不会出现。
+
+### 验证安装
+
+- 打开 DSH 设置，左侧导航里应出现 **Cursor** 分区，卡片显示 SDK 版本。
+- 在 profile 目录里运行 `pnpm exec dsh-cursor-connect doctor --profile <profile>`，并使用该实例对应的 `DSH_HOME`，确认 SDK、当前认证、MCP 回环端口和 Cursor CLI 的状态。
+
+## 配置
+
+### Cursor 账号
+
+在 DSH 的 Cursor 设置中选择「使用 Cursor 账号」，再点击「登录 Cursor 账号」，打开授权页并完成登录。Cursor SDK 为当前 profile 自动签发凭据。模型目录可用后，按需勾选模型并在 DSH 中使用。账号登录需要提供浏览器认证和 profile 服务的本机 DSH 宿主。
+
+登录成功后切换为账号模式，环境变量和已保存的 API Key 继续保留。选择「API Key」可切回原模式。退出或到期后仍保留账号模式，不会自动回退到 API Key，可重新登录。
+
+认证身份变化会取消原有对话和挂起工具，并撤销旧工具结果的恢复记录；单独迟到的旧回合结果不会使用新身份续答。
+
+### API Key
+
+在 API Key 模式下，到 [Cursor Dashboard](https://cursor.com/dashboard) 生成 API Key。Key 的来源按以下顺序生效：
+
+1. 设置卡片里填写的 Key（配置项 `apiKey`，标记为 secret）。保存时同时写入本地保管库，清除时一并删除。
+2. 环境变量 `CURSOR_API_KEY`，适合无界面或脚本场景。
+3. 本地保管库 `$DSH_HOME/.cursor-connect.json`（未设置 `DSH_HOME` 时为 `~/.dsh/.cursor-connect.json`）。写入时把权限收成 0600；Windows 上这只影响只读位，文件保护依赖用户目录本身的访问控制。
+
+保管库无法解析、版本不受支持或 Key 字段无效时，会忽略该来源。设置和环境变量仍按上述顺序生效；两者都没有 Key 时，状态和对话会提示未配置。
+
+当生效来源为插件设置或本地保管库时，打开设置默认显示已保存 Key 的掩码。状态区显示生效 Key 的来源和指纹（由 Key 派生的短哈希）。点击查看、复制或编辑时才读取插件设置或保管库中已保存的 Key（不读取环境变量中的 Key）。「探测」会用 Key 列一次模型，Key 无效时提示「Key 无效」，不显示 SDK 的原始错误。
+探测请求失败或响应无效时，卡片会提示无法确认连通状态。再次探测成功后会显示新的结果。
+清除请求在 5 秒内未收到确认时，卡片会重新查询当前状态，不自动重复清除；读不到则标为未知。
+浏览器超时不取消宿主已接收的写入。宿主写入迟迟未结束时，重载插件仍保留写入顺序；宿主恢复或重启后，先核对当前 Key 状态。
+
+### 模型目录
+
+- 「刷新」从 SDK 拉取你的账号当前可用的模型。还没保存过勾选时，仅自动启用目录中 id 为 `default` 的模型；若账号目录里没有该 id，选择器为空。保存后以勾选为准（保存空选同样得到空选择器）；路由类的 `auto` 不进目录。勾选在保存之前都是草稿。
+- 上下文档位、思考档位和 `fast` 等其他参数只提供 SDK 为该模型声明过的取值；当默认变体缺少可解析的上下文声明时，插件按 200k 作为回退窗口工作。
+- Max 模式按模型开关，默认关闭。关闭时不显示也不发送只属于 Max 变体的取值。
+- 思考档位随当前上下文、Max 状态和其他参数更新。思考档仅由变体声明时，组合中同样来自变体的取值须匹配同一个变体。独立声明的取值仍按其声明和 Max 限制提供。
+- 切换参数后，卡片会把失效的思考档位恢复为草稿中的「跟随默认」。默认档不可用时采用当前组合的首个可用档位。不适用的变体附加默认值可省略，显式选择仍参与校验。保存和对话都会拒绝未声明的显式思考组合。Max 关闭时，已启用模型显式选用的仅限 Max 的上下文或其他参数值也会被拒绝。
+- 图片输入只对实测核对表里的模型默认开启；核对表目前为空，所以默认都不开。你可以按模型手动开启，这个选择在目录刷新后保持不变。
+
+## 使用
+
+### 在模型选择器里对话
+
+在设置卡片里勾选并保存模型后，到模型选择器选中带 Cursor 标签的模型直接对话。中途停止生成会取消 Cursor 端的运行。用量（输入、输出、缓存读取）交给 DSH 自带的计量显示，其中包含 Cursor 内置系统提示词带来的部分。工具回交时报告已经收到的用量，同一次运行续答时只报告新增部分。工具回交和正常结束的响应都保留 SDK 上报的有效推理 token 明细，包括真实零。推理量已计入输出用量。
+
+### 委派已停用
+
+Cursor CLI 委派已停用：设置和进度区域已隐藏，`/cursor` 命令与 `cursor_ask` 工具不再注册。旧的 `delegation`、`delegationDefaultDir` 和 `delegationAllowedDirs` 配置仅为升级与回退保留，修改这些值也不会启用委派。使用模型选择器里的 Cursor 模型继续对话。
+
+## 计费与开销
+
+### 计费
+
+Provider 路径使用当前选中的凭据调用 Cursor，模型调用由你自己的 Cursor 订阅承担，具体额度归属与 Max 模式计费以 Cursor 官方规则为准。插件只服务本机单个用户，不做账号池或转发。
+
+### Cursor 内置提示词的开销
+
+SDK 的本地 agent 会在你的消息之外附带 Cursor 自己的系统提示词，这部分无法去除。PoC 用固定短句 `Reply with exactly: pong`（24 个字符）实测：
+
+| 模型 | 输入 token | 其中缓存读取 | 首个思考 | 首个正文 |
+| --- | --- | --- | --- | --- |
+| `composer-2.5` | 5045 | 384 | 2420 ms | 2842 ms |
+| `composer-2` | 5048 | 384 | 1899 ms | 2173 ms |
+
+测试环境为 DSH `0.2.2-rc.3`、Node v24.15.0、Windows、`@cursor/sdk` 1.4.1。在这组 PoC 中，两次新建 agent 各自的总输入约为 5,000 token，首段正文约在 2–3 秒出现（现有记录未扣除同条件基线，因此未单独剥离固定额外开销）。实际输入量和等待时间取决于模型及请求；会话复用只发送增量，可以避免每轮都重发历史；接近一分钟的工具审批和上下文变化会触发从当前对话重建并发送纳入预算的历史。
+
+## 命令行诊断
+
+在已安装本插件的 profile 目录里运行。工作目录只影响命令解析；读取账号认证仍需显式传入 `--profile`：
+
+```sh
+pnpm exec dsh-cursor-connect doctor
+pnpm exec dsh-cursor-connect status
+pnpm exec dsh-cursor-connect logout
+pnpm exec dsh-cursor-connect doctor --json
+pnpm exec dsh-cursor-connect status --profile <profile>
+pnpm exec dsh-cursor-connect doctor --profile <profile>
+pnpm exec dsh-cursor-connect logout-browser --profile <profile>
+```
+
+- `doctor`：检查 SDK 版本、凭据状态、MCP 回环端口能否监听，以及能否找到 Cursor CLI。配置了凭据时会用真实 SDK 列一次模型。端口检查会短暂监听 `127.0.0.1` 上由系统分配的端口，无需 Key。JSON 字段 `mcpPortAvailable` 表示监听结果，`exitCode` 表示命令退出码。退出码为 `0` 表示回环监听成功且指定 profile 的认证记录无存储错误；回环监听失败或认证记录处于 `storage-error` 时退出码为 `1`。Key 缺失或无效、SDK 探测失败、找不到 Cursor CLI 本身不决定退出码，需分别查看各项诊断结果。
+- `status`：只读取当前状态（不调用 SDK）；API Key 模式下显示生效 Key 的来源、掩码和指纹。
+- `logout`：清除本地保管库里的 Key。
+- `logout-browser`：退出指定 profile 的本地账号登录。
+- `--profile`：让 `status` 和 `doctor` 读取对应 profile 的认证方式、账号登录状态，以及可用时的账号与到期时间。
+- `--json`：机器可读输出。
+
+命令行进程看不到宿主的设置服务。省略 `--profile` 时只读取环境变量和本地保管库；指定 profile 后，按该 profile 保存的认证方式取用凭据。API Key 模式显示的来源仍可能与设置卡片不同。`logout` 不清除环境变量或设置里的 Key；`logout-browser` 必须指定 profile，清除其账号凭据并保留认证方式。账号模式需要使用实际 profile 名称和对应的 `DSH_HOME`。
+
+## 安全与隐私
+
+- 对话端点只接受 Host 为 `127.0.0.1`、来自回环地址、带进程内令牌的 JSON 请求，令牌用常量时间比对，请求体有上限。
+- 工具回交的 MCP 服务只监听 `127.0.0.1` 随机端口，路径里带随机令牌，每一轮运行还有自己的随机路径。
+- 对话和 MCP 的 POST 请求均要求 `Content-Type: application/json`，可带合法参数。
+- 命令行参数、日志、诊断输出和普通状态接口均不包含明文 Key。保管库与账号登录记录都是本机明文 JSON，使用文件权限保护。
+- 插件不修改宿主进程的全局对象，不读写其他插件的状态。
+- 你的对话内容、DSH 系统提示词、工具结果和图片会发给 Cursor 处理，适用 Cursor 自己的隐私政策。
+
+完整说明见[隐私说明](docs/PRIVACY.md)。
+
+## 已知限制
+
+- Cursor 胶囊通过模型目录的 `badge` 字段提供。其他插件先渲染标签时，需要读取该字段或委托给 Cursor 渲染器；两者都不支持时仍可能只显示名称。插件保留原有槽位优先级，其他 provider 的模型标签兼容性需要分别验收。
+- 识别到模型提供商明确的内容拒绝时，插件显示映射后的固定提示，并按不可重试请求错误处理。上游收到的内容包括 DSH 系统提示词、技能、历史和工具上下文，不能仅从最后一句用户输入判断拦截原因；插件不会绕过提供商的内容限制。
+- 模型目录可见不代表当前地区可以使用。SDK 明确报告模型提供商不支持当前地区时，DSH 失败消息显示原句 `This model provider is not supported in your region.`，不附带 HTTP/JSON 包装。协议仍在流开始前使用 HTTP 400，流开始后在 SSE 结束原因中携带 400，避免 DSH 按服务器故障重试；不透传完整 SDK 异常，也不解除 Cursor 的模型访问限制。
+- 使用 Proxifier 这类[按应用匹配的代理](https://www.proxifier.com/docs/win-v4/rules.html)时，需要匹配实际运行插件的 DSH 宿主进程，不能只匹配 Cursor 桌面进程。独立命令行则按其 Node 启动进程匹配。本地回环通信应保持直连；插件不自动修改系统或其他应用的代理设置。
+- `doctor` 的端口检查只验证命令行进程能否监听回环端口，无法验证 DSH 和 Cursor 之间的实际工具回交。
+- 委派已停用。真实使用仍出现「无法确认 Cursor 委派的模型轮次」，此前的 CLI 替身测试不足以证明真实委派可用；本版本撤下全部入口，旧启用值不会恢复功能。
+- 图片核对表还没有实测样本，所有模型默认不开放图片输入。插件接收可解析的内联图片，拒绝 HTTP(S) 图片 URL；较早的用户图片不随重建重发。工具图片回交已通过实际适配器的本地回环测试，包括助手无正文或仅有空白时在原运行续答；真实模型识图仍未验证。
+- Cursor 内置的系统提示词无法去除，每次新建或重建 agent 都会附带这部分输入。
+- SDK 在工具回交前未上报用量时，该段响应不含用量。已开始的 SSE 出错时，错误结束帧只报告已收到且尚未报告的用量。分段计量有回环模拟和隔离宿主回归覆盖。真实 DSH 会话的累计计量显示尚未验收。
+- 已结束的响应无法补记迟到的推理明细。工具回交结束后迟到的缓存读取也无法补记到原响应。续答没有新增输入时，迟到的缓存读取不会计入续答。按时到达的推理明细由 DSH `0.2.2-rc.3` 和 pi-ai `1.3.0` 的本地用量事件测试覆盖。
+- 审批等待超时、MCP 断连或审批期间在历史开头插入消息，续答时都需要从当前对话重建（按上下文预算裁剪旧回合），多付一次历史 token。超时或断连的恢复编号默认保留 30 分钟，最多 64 个；记录仍在时，重复结果不会再次触发重建。本地回环测试确认断连重建只使用首份有效结果的图文和失败状态。等待旧运行取消时，如果交回结果的客户端断开，插件清理旧运行后不再为该请求重建。正常批准续答和审批期间点击停止已在 DSH `0.2.2-rc.5` 的实际 Web 界面用假 Cursor agent 验证。停止控件依赖宿主提供会话标题栏插槽、审批状态和取消权限。真实 Cursor SDK 的长等待续答尚未验证。
+- Cursor 自己压缩上下文之后，这个 agent 不再复用，下一轮从当前对话重建并按预算裁剪。
+- 每个 profile 只保存一个 Cursor 账号登录。到期时间由 SDK 返回，到期后需重新登录。账号权限和能否签发 Key 由 Cursor 管理；退出清除本地账号凭据，重写记录并保留当前所选认证方式，不会自动回退到 API Key。远端撤销通过 Cursor Dashboard 执行。
+- `@cursor/sdk` 还在 Beta，接口变化可能需要插件跟进。
+- 未配置 Key 时也能在设置卡片查看检测到的 SDK 版本。检测不到版本时无法确认是否安装；版本号也不代表原生依赖可用或 Cursor 已连通。
+- 卡片档位过滤、保存校验及发送给 SDK 的参数已通过模拟目录验证。实际 DSH 设置页与选择器的一致性尚未验收。
+- CI 配置覆盖 Ubuntu 和 Windows。本地检查通过不代表两端 CI 已通过，具体结果须对应待交付版本核验。macOS 未验证。
+
+## 文档
+
+- [设计说明](docs/DESIGN.md)：边界、模块结构、工具回交与超时策略、会话复用规则
+- [隐私说明](docs/PRIVACY.md)
+- [ADR-0001：走官方 SDK，不逆向私有协议](docs/adr/0001-official-sdk-not-private-protocol.md)
+- [ADR-0002：挂起调用接近超时前取消并重建，不打全局补丁](docs/adr/0002-no-global-timeout-patch.md)
+- [ADR-0003：委派只启动默认安装中可识别的 Cursor CLI](docs/adr/0003-cursor-cli-launch-trust.md)
+- [ADR-0004：Cursor 账号登录与 profile 存储](docs/adr/0004-cursor-browser-login.md)
+- [变更日志](CHANGELOG.md)
+
+## 致谢
+
+外壳、设置卡片外观和发布工程照 LaoDing 插件家族（[dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)、[dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy)、[dsh-connect-trae](https://github.com/dingminhua/dsh-connect-trae)，MIT）；工具回交状态机、会话指纹和重建 prompt 参考 [pi-cursor-sdk](https://github.com/fitchmultz/pi-cursor-sdk)（MIT）。`@cursor/sdk` 采用 Cursor 的专有许可证，不随本插件分发。详见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+## License
+
+MIT，详见 [LICENSE](LICENSE)。

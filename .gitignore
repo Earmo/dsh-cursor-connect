@@ -1,0 +1,58 @@
+node_modules
+lib/
+coverage/
+.DS_Store
+dist
+dist-ssr
+asset-system
+*.local
+.eslintcache
+report.html
+vite.config.*.timestamp*
+.vscode
+yarn.lock
+npm-debug.log*
+.pnpm-error.log*
+.pnpm-debug.log
+tests/**/coverage/
+coverage/
+
+# Editor directories and files
+.idea
+rebel.xml
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+tsconfig.tsbuildinfo
+.playwright-mcp/
+
+# Cursor 配置（保留 rules/ 规则文件共享）
+.cursor/*
+!.cursor/rules/
+.eslintrc-auto-import.json
+types/auto-imports.d.ts
+auto-imports.d.ts
+
+# AI 代理本地文件（不提交）
+claude-progress.txt
+.yalc
+yalc.lock
+
+metadata.json
+
+.agent/
+.agents/
+
+# 本地参考资料、工单和历史文档（不提交）
+/.external-system/
+/.scratch/
+/GLOSSARY.md
+/docs/agents/
+/docs/plan/
+/docs/POC.md
+
+# 本地截图默认忽略，仅公开 README 使用的效果图
+/docs/image/*
+!/docs/image/setting.png
+!/docs/image/chat.png

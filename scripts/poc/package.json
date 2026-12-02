@@ -1,0 +1,12 @@
+{
+  "name": "dsh-cursor-connect-poc",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24"
+  },
+  "dependencies": {
+    "@cursor/sdk": "~1.4"
+  }
+}

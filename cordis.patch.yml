@@ -1,0 +1,4 @@
+# 插件 id 保持 dsh-cursor-connect：它是入口 id、设置命名空间和 /plugins/<id>/ 路由前缀。
+- insert:
+    - id: dsh-cursor-connect
+      name: dsh-cursor-connect

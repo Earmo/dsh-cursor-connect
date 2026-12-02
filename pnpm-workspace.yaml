@@ -1,0 +1,5 @@
+packages:
+  - '.'
+
+# rc 版本刚发布时也会被装上。锁文件配合 --frozen-lockfile 使用。
+minimumReleaseAge: 0

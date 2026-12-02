@@ -1,0 +1,194 @@
+# DSH Cursor Connect
+
+[中文](README.md)
+
+A DeepSeek Harness (DSH) plugin for using Cursor models through the official `@cursor/sdk`. Sign in with a Cursor account or supply an API key. The plugin does not reverse-engineer Cursor's private protocol or read local sign-in credentials from the Cursor desktop app or CLI. Calls count against your own Cursor subscription.
+
+This version is not yet published to npm; install it from a package you build from source.
+
+## Features
+
+- **Provider path**: Cursor models appear in the DSH model picker (provider `cursor`) and stream both text and thinking. Tool calls made by the model are handed back to DSH, which runs them through its usual approval flow; Cursor's own read, write and shell tools are unavailable.
+- **Settings card**: sign in with Cursor or enter an API key, check connectivity, manage models (enabled set, context tier, thinking level, other declared parameters, Max mode, image input).
+- **CLI diagnostics**: `doctor`, `status`, `logout`, `logout-browser`.
+
+## Screenshots
+
+### Settings
+
+![Cursor settings: authentication and model catalog](docs/image/setting.png)
+
+### Chat
+
+![Cursor chat with an image input example](docs/image/chat.png)
+
+## How it works
+
+### Provider path
+
+DSH talks to a loopback endpoint the plugin opens on `127.0.0.1` using the OpenAI completions protocol. The plugin uses the SDK to create a local Cursor agent that has only the `mcp` tool group and loads no local settings (`settingSources: []`). The tools DSH offers for the current turn are exposed with a `dsh__` prefix on a separate MCP server that listens only on `127.0.0.1`.
+
+When Cursor calls one of these tools, the call is held, and the plugin hands the batch to DSH with `finish_reason: tool_calls`. Once DSH has run them (including approval), the same run can continue if the results are appended to unchanged history and the session is eligible for reuse. When continuing the same run with image input enabled, each tool's text and images are returned together by call ID without resending the conversation history. On DSH hosts with session header actions, the header shows Stop generating while a Cursor tool awaits approval. Clicking it uses the host's turn cancellation signal to end held calls and start cancelling the corresponding Cursor run immediately. The plugin cancels the run if a held call approaches the SDK's 60-second limit or the MCP connection closes. When the original session returns the result with the same identity and a valid recovery record, it rebuilds the agent from the current conversation (trimming older turns if it exceeds the context budget) without interrupting other waiting sessions. It never patches the host process's global timers.
+
+When eligible, multi-turn conversations reuse one Cursor agent and send only the new user message (requiring the same model, credential, and parameters, matching prefix history including prior assistant text, and a single new user message at the end). The agent is rebuilt from the current conversation, trimming older turns to fit the context budget, when the system prompt, history, branch or compaction summary, model, credential, or parameters change, and after 20 consecutive incremental sends. See the [design notes](docs/DESIGN.md) for details.
+
+Unloading the plugin closes chat connections that are still waiting for credentials. Credential writes already accepted by DSH remain in the queue.
+
+## Installation
+
+### Requirements
+
+- DSH `>=0.1.7-rc.1 <0.3.0-0`. Development and local regression tests use `0.2.2-rc.3`.
+- Node.js: `^22.19.0 || >=24`
+- pnpm: `10.33.2`
+
+### Build and install from source
+
+```sh
+pnpm install
+pnpm run check
+pnpm pack
+dsh plugin --profile <profile> add ./dsh-cursor-connect-<version>.tgz
+```
+
+Restart the DSH process for that profile afterwards.
+
+Install the packed `.tgz`; do not hand the source directory to `dsh plugin add`. A directory is recorded as a link, the installer does not fetch transitive dependencies, and the SDK's native platform package (`@cursor/sdk-win32-x64` on Windows) will be missing.
+
+### Verify the installation
+
+- Open DSH settings: a **Cursor** section should appear in the left navigation, and the card shows the SDK version.
+- Run `pnpm exec dsh-cursor-connect doctor --profile <profile>` in the profile directory with the instance's corresponding `DSH_HOME` to check the SDK, current authentication, the MCP loopback port and the Cursor CLI.
+
+## Configuration
+
+### Cursor account
+
+In Cursor settings in DSH, select **Cursor account**, then click **Sign in with Cursor** and complete the authorization in your browser. The Cursor SDK issues a credential for the current profile. Once the model catalog is ready, select the models you want to use in DSH. Account sign-in requires a local DSH host with browser authentication and a profile service.
+
+Successful sign-in selects account mode. Existing API keys and environment variables are retained. Select **API Key** to switch back. Signing out or letting a credential expire leaves account mode selected without automatically falling back to an API key, so you can sign in again.
+
+An identity change cancels existing chats and held tools and invalidates recovery records for old tool results. Late results submitted alone from an old turn do not continue under the new identity.
+
+### API key
+
+In API key mode, create an API key in the [Cursor Dashboard](https://cursor.com/dashboard). Key sources take effect in this order:
+
+1. The key entered in the settings card (config field `apiKey`, marked secret). Saving also writes it to the local vault; clearing removes it from both.
+2. The environment variable `CURSOR_API_KEY`, for headless or scripted use.
+3. The local vault `$DSH_HOME/.cursor-connect.json` (`~/.dsh/.cursor-connect.json` when `DSH_HOME` is unset). Writes set the file mode to 0600; on Windows this only toggles the read-only bit, so protection relies on the access control of your user directory.
+
+The vault is ignored if its JSON cannot be parsed, its version is unsupported, or its key field is invalid. A key from settings or the environment variable still works, with settings taking precedence. If neither supplies a key, status and chat report that no key is configured.
+
+When the active source is plugin settings or the local vault, opening settings shows the saved key's mask by default. The status area lists the active key's source and fingerprint (a short hash derived from the key). Viewing, copying or editing reads the saved key from plugin settings or the vault on demand (it does not read a key from the environment variable). "Probe" lists models once with the key; an invalid key is reported as "Key is invalid" without the SDK's raw error.
+If the probe request fails or returns an invalid response, the card reports that connectivity could not be confirmed. A successful retry shows the new result.
+If clearing the key is not confirmed within 5 seconds, the card checks the current status without resending the clear request. It shows the status as unknown if the check fails.
+A browser timeout does not cancel a write that DSH has already accepted. If the host write stays pending, reloading the plugin preserves the write order. Check the key status after DSH recovers or restarts.
+
+### Model catalog
+
+- "Refresh" fetches the models your account can use from the SDK. Until you save a selection, only the model with id `default` from the catalog is enabled automatically; if the account catalog has no such id, the picker is empty. After saving, the saved selection applies (saving an empty selection likewise leaves the picker empty); the routing model `auto` never enters the catalog. Selections are drafts until saved.
+- Context tiers, thinking levels and other parameters such as `fast` offer only the values the SDK declares for that model; when the default variant lacks a parsable context declaration, the plugin falls back to a 200k window.
+- Max mode is a per-model switch and is off by default. While it is off, values that exist only in Max variants are neither shown nor sent.
+- Thinking levels depend on the current context tier, Max setting, and other parameters. When the catalog declares a thinking level only through variants, the selected variant-derived values must match a single variant. Independently declared values remain available subject to Max restrictions.
+- Changing a parameter resets an unavailable thinking level to the default in the draft. If the default level is unavailable, the first compatible level applies. Variant defaults that do not fit can be omitted. Explicit choices are still validated. Saving and chat both reject explicitly selected thinking combinations absent from the catalog. While Max is off, they also reject explicitly selected Max-only context tiers or other parameter values on enabled models.
+- Image input is on by default only for models in the measured check table; the table is empty for now, so it starts off for every model. You can turn it on per model, and that choice survives catalog refreshes.
+
+## Usage
+
+### Chat from the model picker
+
+After you select and save models in the settings card, pick a model with the Cursor label in the model picker and chat. Stopping a response also cancels the run on the Cursor side. Usage (input, output, cache reads) goes to DSH's built-in meter, including the share caused by Cursor's built-in system prompt. Tool handoff reports the usage already received, and later responses in the same run report only the increase. Tool handoffs and successful completions preserve valid reasoning token counts reported by the SDK, including explicit zero. Output usage already includes reasoning tokens.
+
+### Delegation is disabled
+
+Cursor CLI delegation is disabled: its settings and progress display are hidden, and the `/cursor` command and `cursor_ask` tool are no longer registered. Existing `delegation`, `delegationDefaultDir` and `delegationAllowedDirs` values are retained only for upgrades and rollback; changing them cannot enable delegation. Continue chatting with Cursor models from the model picker.
+
+## Billing and overhead
+
+### Billing
+
+The Provider path calls Cursor with your selected credential. Model calls are billed to your own Cursor subscription, and quota pooling and Max-mode billing follow Cursor's own terms. The plugin serves a single local user; it has no account pool and does not relay requests for others.
+
+### Overhead of Cursor's built-in prompt
+
+The SDK's local agent adds Cursor's own system prompt on top of your messages, and it cannot be removed. The PoC measured it with the fixed prompt `Reply with exactly: pong` (24 characters):
+
+| Model | Input tokens | Of which cache reads | First thinking | First text |
+| --- | --- | --- | --- | --- |
+| `composer-2.5` | 5045 | 384 | 2420 ms | 2842 ms |
+| `composer-2` | 5048 | 384 | 1899 ms | 2173 ms |
+
+Measured on DSH `0.2.2-rc.3`, Node v24.15.0, Windows, `@cursor/sdk` 1.4.1. In this PoC, each of the two new agent runs used roughly 5,000 input tokens, with first text appearing in about 2–3 seconds (these records do not subtract a matched baseline, so fixed overhead is not isolated). Actual input tokens and latency depend on the model and request; session reuse sends only increments so history is not resent every turn, while tool approvals approaching one minute and context changes trigger a rebuild from the current conversation that sends the budgeted history.
+
+## CLI diagnostics
+
+Run these in a profile directory where the plugin is installed. The working directory affects command resolution only; reading account authentication still requires an explicit `--profile`:
+
+```sh
+pnpm exec dsh-cursor-connect doctor
+pnpm exec dsh-cursor-connect status
+pnpm exec dsh-cursor-connect logout
+pnpm exec dsh-cursor-connect doctor --json
+pnpm exec dsh-cursor-connect status --profile <profile>
+pnpm exec dsh-cursor-connect doctor --profile <profile>
+pnpm exec dsh-cursor-connect logout-browser --profile <profile>
+```
+
+- `doctor`: checks the SDK version, credential state, whether an MCP loopback listener can be opened, and whether the Cursor CLI can be found. When credentials are configured, it lists models once with the real SDK. The port check briefly listens on an OS-assigned port on `127.0.0.1` without requiring a key. The JSON fields `mcpPortAvailable` and `exitCode` report the bind result and command exit code. Exit code `0` means the loopback bind succeeded and the selected profile's auth record has no storage error; it exits with `1` when the bind fails or the auth record is in `storage-error`. Missing or invalid keys, SDK probe failures, or a missing Cursor CLI do not themselves determine the exit code and must be checked in the reported diagnostics.
+- `status`: reads current state only (without calling the SDK); in API key mode, shows the active key source, mask and fingerprint.
+- `logout`: clears the key from the local vault.
+- `logout-browser`: removes the local Cursor sign-in for the selected profile.
+- `--profile`: lets `status` and `doctor` read that profile's authentication mode, account sign-in state, and, when available, account and expiration time.
+- `--json`: machine-readable output.
+
+The CLI process cannot see the host's settings service. Without `--profile`, it reads only the environment variable and local vault; with a profile, it uses that profile's saved authentication mode. In API key mode its reported source may still differ from the settings card. `logout` does not clear the environment variable or the key in settings. `logout-browser` requires a profile and clears its account credentials while retaining the selected mode. For account mode, use the actual profile name with its corresponding `DSH_HOME`.
+
+## Security and privacy
+
+- The chat endpoint accepts only JSON requests whose Host is `127.0.0.1`, that come from a loopback address and carry the in-process token; the token is compared in constant time and the request body is size-limited.
+- The MCP server for tool handoff listens only on a random `127.0.0.1` port, with a random token in the path and a separate random path per run.
+- Chat and MCP POST requests both require `Content-Type: application/json`, with optional valid parameters.
+- Command-line arguments, logs, diagnostics and regular status responses omit the plaintext key. The vault and account sign-in records are local plaintext JSON files protected by file permissions.
+- The plugin does not modify global objects of the host process and does not read or write other plugins' state.
+- Your conversation, the DSH system prompt, tool results and images are sent to Cursor for processing and are subject to Cursor's own privacy policy.
+
+See the [privacy notes](docs/PRIVACY.md) for the full picture.
+
+## Known limitations
+
+- The Cursor capsule is supplied through the model catalog's `badge` field. A label renderer selected from another plugin must read that field or delegate to Cursor's renderer; otherwise it may show only the name. The plugin retains its existing slot priority, and label compatibility for other providers requires separate acceptance checks.
+- When the plugin recognizes an explicit content rejection from a model provider, it shows a mapped, fixed message as a non-retryable request error. The upstream input includes DSH system instructions, skills, history and tool context, so the last user message alone does not identify the trigger. The plugin does not bypass provider content restrictions.
+- A model appearing in the catalog does not guarantee availability in your region. When the SDK explicitly reports this restriction, the DSH failure message shows the original sentence `This model provider is not supported in your region.` without an HTTP/JSON wrapper. The protocol still uses HTTP 400 before streaming, or 400 in the SSE finish reason after streaming starts, so DSH does not retry it as a server failure. Full SDK exceptions are not forwarded, and the plugin cannot remove Cursor's model-access restrictions.
+- With [application-based proxy rules](https://www.proxifier.com/docs/win-v4/rules.html), such as Proxifier, match the DSH host process that runs the plugin, not just the Cursor desktop process. Match the launching Node process for standalone CLI use. Keep local loopback connections direct; the plugin does not automatically change system or other applications' proxy settings.
+- The `doctor` port check only verifies that the CLI process can listen on loopback. It does not verify tool handoff between DSH and Cursor.
+- Delegation is disabled. Real use still reports that Cursor model rounds cannot be confirmed; earlier CLI stub tests did not establish that real delegation works. This version removes all entry points, and previously enabled settings cannot restore the feature.
+- The image check table has no measured samples yet, so image input starts off for every model. The plugin accepts parsable inline images and rejects HTTP(S) image URLs; earlier user images are not resent on rebuilds. Tool image handoff passes local loopback tests through the actual adapter, including same-run continuation when the assistant text is absent or whitespace-only; recognition by real models has not been verified.
+- Cursor's built-in system prompt cannot be removed; every new or rebuilt agent includes that input.
+- If the SDK has not reported usage before a tool handoff, that response has no usage field. If an active SSE stream fails, its final error frame includes only usage already received and not yet reported. Local loopback and isolated host tests cover segmented accounting. The cumulative meter in a live DSH session remains unverified.
+- Late reasoning details cannot update a completed response. Cache-read details that arrive after a tool handoff cannot update the original response either. When the continuation has no new input, it cannot account for those late cache reads. Local usage-event tests with DSH `0.2.2-rc.3` and pi-ai `1.3.0` cover reasoning details that arrive on time.
+- If an approval times out, the MCP connection drops, or a message is prepended during approval, continuing requires rebuilding from the current conversation (trimming older turns to fit the context budget) and resending the history. By default, the plugin retains up to 64 recovery IDs for timeouts and disconnects for 30 minutes; duplicates do not trigger another rebuild while their IDs are retained. Local loopback tests verify that disconnect recovery uses only the first valid result's text, images, and failure status. If the client returning the result disconnects while the plugin is waiting for the old run to cancel, the plugin cleans up the old run and skips rebuilding for that request. Normal approval and continuation, and clicking Stop generating during approval, were verified in the live DSH `0.2.2-rc.5` Web UI with a stub Cursor agent. The stop control depends on the host providing the session header slot, approval state, and cancellation permission. Continuation after long waits with the real Cursor SDK remains unverified.
+- After Cursor compacts its own context, that agent is no longer reused and the next turn rebuilds from the current conversation with budget trimming.
+- Each profile stores one Cursor account sign-in. Expiration is returned by the SDK, and you must sign in again after it expires. Cursor controls account permissions and key issuance. Sign-out clears local account credentials and rewrites the record while retaining the selected authentication mode, without automatically falling back to an API key. Revoke the key in the Cursor Dashboard.
+- `@cursor/sdk` is still in beta, and API changes may require plugin updates.
+- The settings card shows the detected SDK version even without an API key. If no version is detected, installation is unconfirmed. This does not check native SDK dependencies or connectivity to Cursor.
+- Card filtering, save validation, and the parameters sent to the SDK pass tests with a simulated catalog. Agreement between the live DSH settings page and model picker has not been verified.
+- The CI configuration covers Ubuntu and Windows. A passing local check does not establish that both CI jobs passed; verify the results for the revision being delivered. macOS remains untested.
+
+## Documentation
+
+- [Design notes](docs/DESIGN.md): boundaries, module structure, tool handoff and timeout strategy, session reuse rules
+- [Privacy notes](docs/PRIVACY.md)
+- [ADR-0001: official SDK, no private protocol](docs/adr/0001-official-sdk-not-private-protocol.md)
+- [ADR-0002: cancel and rebuild held calls before timeout instead of a global patch](docs/adr/0002-no-global-timeout-patch.md)
+- [ADR-0003: launch only recognized Cursor CLI builds from the default install](docs/adr/0003-cursor-cli-launch-trust.md)
+- [ADR-0004: Cursor account sign-in and profile storage](docs/adr/0004-cursor-browser-login.md)
+- [Changelog](CHANGELOG.md)
+
+## Acknowledgements
+
+The plugin shell, settings-card look and release engineering follow LaoDing's plugin family ([dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder), [dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy), [dsh-connect-trae](https://github.com/dingminhua/dsh-connect-trae), MIT). The tool-handoff state machine, session fingerprint and rebuild prompt draw on [pi-cursor-sdk](https://github.com/fitchmultz/pi-cursor-sdk) (MIT). `@cursor/sdk` is under Cursor's proprietary license and is not distributed with this plugin. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## License
+
+MIT; see [LICENSE](LICENSE).

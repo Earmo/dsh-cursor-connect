@@ -1,0 +1,488 @@
+/**
+ * 把 Cursor 登记成走回环 shim 的 OpenAI completions provider。
+ *
+ * 鉴权是惰性的：pi-ai 的 auth 平面不持有 Cursor Key，
+ * 每次请求的 apiKey 是 shim 的进程内令牌。
+ * 不支持对话中途的系统消息，系统提示词由转写内联进首条用户消息。
+ *
+ * @module dsh-cursor-connect/adapter
+ */
+
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { Context } from '@deepseek-ai/cordis'
+import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import type {
+  GenerateOptions,
+  LlmAdapter,
+  LlmConfigurableProvider,
+  LlmDiscoveredModel,
+  LlmModelDiscoveryRequest,
+  LlmModelInfo,
+  PreparedAdapterCall,
+  StreamChunk,
+} from '@deepseek-ai/dsh-llm'
+import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import type { PiAiAdapterOptions, ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
+import { createProvider } from '@earendil-works/pi-ai'
+import type { AuthContext, CredentialStore, Model, Provider, ProviderStreams, StreamOptions, TranscriptContext } from '@earendil-works/pi-ai'
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
+import type { CatalogModel } from './catalog.ts'
+import { maxOutputTokens } from './catalog.ts'
+import { classifyCursorChatFailure } from './chat-error.ts'
+import { CURSOR_ADAPTER_REQUEST_HEADER, type CursorShim } from './shim.ts'
+import { CURSOR_PLUGIN_ID } from './status-paths.ts'
+import { dataUrlImage, TOOL_RESULT_IMAGE_NOTE } from './transcript.ts'
+
+export const CURSOR_PROVIDER = 'cursor'
+export const CURSOR_PROVIDER_NAME = 'Cursor'
+
+const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
+
+const IMAGE_BUDGETS = {
+  maxRequestImageBytes: 20 * 1024 * 1024,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
+  requestImagePixelBudget: 2048 * 2048,
+  requestImageMaxBytes: 1024 * 1024,
+} as const
+
+const credentials: CredentialStore = {
+  async read() { return undefined },
+  async list() { return [] },
+  async modify(_providerId, fn) { return fn(undefined) },
+  async delete() {},
+}
+
+const authContext: AuthContext = {
+  async env() { return undefined },
+  async fileExists() { return false },
+}
+
+export type CursorAdapterSource = Pick<CursorShim, 'baseUrl' | 'secret' | 'captureAdapterRequest'>
+
+/**
+ * 适配器读的是活目录。shim 端口要等监听成功后才写进模型的 baseUrl。
+ */
+export function createCursorAdapter(source: {
+  shim: CursorAdapterSource
+  models: () => readonly CatalogModel[]
+  resolveAttachments?: PiAiAdapterOptions['resolveAttachments']
+}): PiAiAdapter {
+  const buildModels = (): Model<'openai-completions'>[] => {
+    if (source.shim.baseUrl === '') return []
+    const baseUrl = `${source.shim.baseUrl}/v1`
+    return source.models().map(model => ({
+      id: model.id,
+      name: model.name,
+      api: 'openai-completions' as const,
+      provider: CURSOR_PROVIDER,
+      baseUrl,
+      input: model.supportsImages === true ? ['text' as const, 'image' as const] : ['text' as const],
+      cost: NO_COST,
+      contextWindow: model.contextTokens,
+      maxTokens: maxOutputTokens(model.contextTokens),
+      reasoning: model.thinkingLevelMap !== undefined,
+      ...model.thinkingLevelMap === undefined ? {} : { thinkingLevelMap: model.thinkingLevelMap },
+      compat: {
+        supportsDeveloperRole: false,
+        supportsMidConvoSystemMessages: false,
+      },
+    }))
+  }
+
+  const requestScope = new AsyncLocalStorage<string>()
+  const base = createProvider({
+    id: CURSOR_PROVIDER,
+    name: CURSOR_PROVIDER_NAME,
+    auth: {
+      apiKey: {
+        name: 'Cursor shim token',
+        // 必须返回对象。返回 undefined 时，pi-ai 会报 provider 未配置。
+        // 真正的令牌由 resolveApiKey 按请求交给 pi-ai，不进这条 auth 平面。
+        async resolve({ credential }) {
+          const apiKey = credential?.key
+          return {
+            auth: apiKey === undefined || apiKey.length === 0 ? {} : { apiKey },
+            source: 'Cursor shim token',
+          }
+        },
+      },
+    },
+    models: buildModels(),
+    api: cursorProviderStreams(openAICompletionsApi(), requestScope),
+  })
+
+  const provider: Provider<'openai-completions'> = {
+    ...base,
+    getModels: () => buildModels(),
+  }
+
+  const profile: ResolvedPiAiProviderProfile = {
+    provider: CURSOR_PROVIDER,
+    displayName: CURSOR_PROVIDER_NAME,
+    streamIdleTimeoutMs: 300_000,
+    ...IMAGE_BUDGETS,
+    retryPolicy: resolveRetryPolicy(undefined, 'dsh-cursor-connect retryPolicy'),
+    piProvider: provider,
+    modelErrors: new Map(),
+    configuredMaxTokens: new Map(),
+  }
+  const profiles = new Map<string, ResolvedPiAiProviderProfile>([[CURSOR_PROVIDER, profile]])
+
+  return new CursorPiAiAdapter({
+    profiles: () => profiles,
+    auth: { credentials, authContext },
+    resolveApiKey: async () => source.shim.secret,
+    prepareHeaders(request, headers) {
+      // 会话编号只用来分开相同内容的对话，不进模型请求正文。
+      if (request.sessionId !== undefined && request.sessionId !== '') {
+        headers.set('x-session-id', request.sessionId)
+      }
+      return headers
+    },
+    ...source.resolveAttachments === undefined ? {} : { resolveAttachments: source.resolveAttachments },
+  }, requestScope, source.shim)
+}
+
+/** 直接调用和宿主准备的调用共用工具结果过滤、回合取消和用量映射。 */
+class CursorPiAiAdapter extends PiAiAdapter {
+  constructor(
+    options: PiAiAdapterOptions,
+    private readonly requestScope: AsyncLocalStorage<string>,
+    private readonly shim: CursorAdapterSource,
+  ) {
+    super(options)
+  }
+
+  /** 目录胶囊由宿主传给当前标签渲染器，不依赖本插件先取得 single 槽。 */
+  override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    const models = await super.listModels(provider)
+    return models.map(model => ({
+      ...model,
+      badge: { text: CURSOR_PROVIDER_NAME, tone: 'neutral' },
+    }))
+  }
+
+  override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    return this.streamWithRequest(super.stream(deduplicateToolResultBatches(options)), options.signal)
+  }
+
+  override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    const prepared = await super.prepareCall(provider, model, signal)
+    return {
+      ...prepared,
+      stream: options => this.streamWithRequest(prepared.stream(deduplicateToolResultBatches(options)), options.signal),
+    }
+  }
+
+  private async *streamWithRequest(stream: AsyncIterable<StreamChunk>, signal: AbortSignal | undefined): AsyncGenerator<StreamChunk> {
+    const iterator = stream[Symbol.asyncIterator]()
+    // 保留宿主回合的信号。pi-ai 的流结束时会取消它自己的信号。
+    const capture = this.shim.captureAdapterRequest(signal)
+    try {
+      while (true) {
+        // 宿主按需迭代，ProviderStreams 在消费流时才开始工作。
+        const result = await this.requestScope.run(capture.requestId, () => iterator.next())
+        if (result.done) return
+        const chunk = result.value
+        if (chunk.type === 'finish' && chunk.reason.kind === 'error'
+          && chunk.reason.failure.code === 'INVALID_REQUEST') {
+          const failure = classifyCursorChatFailure(chunk.reason.failure.message)
+          if (failure.code === 'model_region_unavailable' || failure.kind === 'policy') {
+            // 宿主已有分类，只清除 pi-ai 包装的 HTTP/JSON 文本，不透传 SDK 异常原文。
+            yield {
+              ...chunk,
+              reason: {
+                ...chunk.reason,
+                failure: { ...chunk.reason.failure, message: failure.message },
+              },
+            }
+            continue
+          }
+        }
+        const reasoningTokens = capture.reasoningTokens
+        if (chunk.type === 'usage' && reasoningTokens !== undefined) {
+          yield { ...chunk, usage: { ...chunk.usage, reasoningTokens } }
+        } else {
+          yield chunk
+        }
+      }
+    } finally {
+      capture.dispose()
+      await iterator.return?.()
+    }
+  }
+}
+
+/** 同批每个调用只保留首份结果，文本、图片和失败状态一起保留或排除。 */
+function deduplicateToolResultBatches(options: GenerateOptions): GenerateOptions {
+  const seen = new Set<string>()
+  const messages = options.messages.filter(message => {
+    if (message.role !== 'tool') {
+      seen.clear()
+      return true
+    }
+    if (seen.has(message.toolCallId)) return false
+    seen.add(message.toolCallId)
+    return true
+  })
+  return messages.length === options.messages.length ? options : { ...options, messages }
+}
+
+/** 写回工具失败标记，并让同一次回环响应关联到当前适配器调用。 */
+function cursorProviderStreams(streams: ProviderStreams, requestScope: AsyncLocalStorage<string>): ProviderStreams {
+  const cursorOptions = (context: TranscriptContext, options?: StreamOptions): StreamOptions => {
+    const requestId = requestScope.getStore()
+    return {
+      ...options,
+      ...requestId === undefined ? {} : {
+        headers: { ...options?.headers, [CURSOR_ADAPTER_REQUEST_HEADER]: requestId },
+      },
+      async onPayload(payload, current) {
+        // pi-ai 的 OpenAI 序列化会丢掉 toolResult.isError，重建文本需要这个标记。
+        const replaced = await options?.onPayload?.(payload, current)
+        return annotateFailedTools(replaced ?? payload, context)
+      },
+    }
+  }
+  return {
+    ...streams,
+    stream(model, context, options) {
+      return streams.stream(model, context, cursorOptions(context, options))
+    },
+    // 宿主走 streamSimple，回调须传入这一入口。
+    streamSimple(model, context, options) {
+      return streams.streamSimple(model, context, cursorOptions(context, options))
+    },
+  }
+}
+
+interface TaggedImage {
+  id: string
+  data: string
+  mimeType: string
+}
+
+function annotateFailedTools(payload: unknown, context: TranscriptContext): unknown {
+  if (typeof payload !== 'object' || payload === null || !('messages' in payload)) return payload
+  const messages = payload.messages
+  if (!Array.isArray(messages)) return payload
+  const serializedByOriginal = serializedIdsByOriginal(context, messages)
+  const failed = new Set<string>()
+  const imagesById = new Map<string, TaggedImage[]>()
+  for (const message of context.messages) {
+    if (message.role !== 'toolResult') continue
+    const id = serializedByOriginal.get(message.toolCallId) ?? message.toolCallId
+    if (message.isError === true) failed.add(id)
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block.type !== 'image') continue
+      const images = imagesById.get(id) ?? []
+      images.push({ id, data: block.data, mimeType: block.mimeType })
+      imagesById.set(id, images)
+    }
+  }
+  if (failed.size === 0 && imagesById.size === 0) return payload
+  return {
+    ...payload,
+    messages: messages.map((message, index) => annotateMessage(message, messages, index, failed, imagesById)),
+  }
+}
+
+/**
+ * pi-ai 会整段跳过 error/aborted 的助手轮次。
+ * 只把仍会写进 assistant.tool_calls 的调用按顺序对上序列化编号。
+ */
+function serializedIdsByOriginal(context: TranscriptContext, messages: readonly unknown[]): Map<string, string> {
+  const originalIds: string[] = []
+  for (const message of context.messages) {
+    if (message.role !== 'assistant' || message.stopReason === 'error' || message.stopReason === 'aborted') continue
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (block.type === 'toolCall') originalIds.push(block.id)
+    }
+  }
+  const serializedIds = payloadToolCallIds(messages)
+  const mapped = new Map<string, string>()
+  const count = Math.min(originalIds.length, serializedIds.length)
+  for (let index = 0; index < count; index += 1) {
+    const original = originalIds[index]
+    const serialized = serializedIds[index]
+    if (original !== undefined && serialized !== undefined) mapped.set(original, serialized)
+  }
+  // 被跳过的助手轮次没有 tool_calls，但工具结果还在，而且编号可能已经改写。
+  const payloadResultIds = payloadToolResultIds(messages)
+  let payloadIndex = 0
+  for (const message of context.messages) {
+    if (message.role !== 'toolResult') continue
+    const known = mapped.get(message.toolCallId)
+    if (known !== undefined) {
+      while (payloadIndex < payloadResultIds.length && payloadResultIds[payloadIndex] !== known) payloadIndex += 1
+      if (payloadIndex < payloadResultIds.length) payloadIndex += 1
+      continue
+    }
+    const serialized = payloadResultIds[payloadIndex]
+    if (serialized === undefined) continue
+    mapped.set(message.toolCallId, serialized)
+    payloadIndex += 1
+  }
+  return mapped
+}
+
+function payloadToolResultIds(messages: readonly unknown[]): string[] {
+  const ids: string[] = []
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue
+    const record = message as { role?: unknown, tool_call_id?: unknown }
+    if (record.role === 'tool' && typeof record.tool_call_id === 'string') ids.push(record.tool_call_id)
+  }
+  return ids
+}
+
+function payloadToolCallIds(messages: readonly unknown[]): string[] {
+  const ids: string[] = []
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue
+    const record = message as { role?: unknown, tool_calls?: unknown }
+    if (record.role !== 'assistant' || !Array.isArray(record.tool_calls)) continue
+    for (const call of record.tool_calls) {
+      if (typeof call === 'object' && call !== null && 'id' in call && typeof call.id === 'string') ids.push(call.id)
+    }
+  }
+  return ids
+}
+
+function annotateMessage(
+  message: unknown,
+  messages: readonly unknown[],
+  index: number,
+  failed: ReadonlySet<string>,
+  imagesById: ReadonlyMap<string, readonly TaggedImage[]>,
+): unknown {
+  if (typeof message !== 'object' || message === null) return message
+  const record = message as { role?: unknown, tool_call_id?: unknown, content?: unknown }
+  if (record.role === 'tool' && typeof record.tool_call_id === 'string' && failed.has(record.tool_call_id)) {
+    return { ...record, is_error: true }
+  }
+  const batchIds = precedingToolIds(messages, index)
+  const batchImages = batchIds.flatMap(id => imagesById.get(id) ?? [])
+  if (!isSyntheticImageBatch(record, batchImages)) return message
+  const content: unknown[] = []
+  for (const image of batchImages) {
+    content.push({ type: 'text', text: `tool image ${image.id}` })
+    content.push({
+      type: 'image_url',
+      image_url: { url: `data:${image.mimeType};base64,${image.data}` },
+    })
+  }
+  return { ...record, dsh_tool_image_carrier: true, content }
+}
+
+/** 紧挨在这条用户消息前面的工具结果编号，按对话顺序。 */
+function precedingToolIds(messages: readonly unknown[], index: number): string[] {
+  const ids: string[] = []
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const message = messages[cursor]
+    if (typeof message !== 'object' || message === null) break
+    const record = message as { role?: unknown, tool_call_id?: unknown }
+    if (record.role !== 'tool') break
+    if (typeof record.tool_call_id === 'string' && record.tool_call_id !== '') ids.push(record.tool_call_id)
+  }
+  ids.reverse()
+  return ids
+}
+
+/**
+ * 合成图片消息必须紧跟这一批工具结果，正文只有固定说明，图片字节也和这批一致。
+ * 用户自己写下同一句说明时，原文字和图片都留下。
+ */
+function isSyntheticImageBatch(
+  message: { role?: unknown, content?: unknown },
+  batchImages: readonly TaggedImage[],
+): boolean {
+  if (message.role !== 'user' || !Array.isArray(message.content) || batchImages.length === 0) return false
+  const found: string[] = []
+  let sawNote = false
+  for (const part of message.content) {
+    if (typeof part !== 'object' || part === null || !('type' in part)) return false
+    if (part.type === 'text') {
+      if (!('text' in part) || part.text !== TOOL_RESULT_IMAGE_NOTE) return false
+      sawNote = true
+      continue
+    }
+    if (part.type !== 'image_url' || !('image_url' in part)) return false
+    const url = part.image_url
+    if (typeof url !== 'object' || url === null || !('url' in url) || typeof url.url !== 'string') return false
+    const image = dataUrlImage(url.url)
+    if (image === undefined) return false
+    found.push(image.data)
+  }
+  if (!sawNote || found.length !== batchImages.length) return false
+  return found.every((data, imageIndex) => data === batchImages[imageIndex]?.data)
+}
+
+interface AdapterHandle {
+  (): void
+  replace(providers: string[]): void
+}
+
+export interface CursorLlmHost {
+  registerAdapter(providers: string[], adapter: LlmAdapter): AdapterHandle
+  registerConfigurableProviders(entries: readonly LlmConfigurableProvider[]): () => void
+  registerModelDiscovery(
+    settingsNs: string,
+    discover: (request: LlmModelDiscoveryRequest, signal?: AbortSignal) => Promise<readonly LlmDiscoveredModel[]>,
+  ): () => void
+}
+
+export interface CursorProviderRegistration {
+  dispose(): void
+  notify(): void
+}
+
+/**
+ * 登记 provider、可配置目录和模型发现。中途失败时放开已经拿到的句柄。
+ */
+export function registerCursorProvider(
+  llm: CursorLlmHost,
+  adapter: LlmAdapter,
+  discover: (request: LlmModelDiscoveryRequest, signal?: AbortSignal) => Promise<readonly LlmDiscoveredModel[]>,
+): CursorProviderRegistration {
+  const releases: Array<() => void> = []
+  try {
+    const adapterHandle = llm.registerAdapter([CURSOR_PROVIDER], adapter)
+    releases.push(adapterHandle)
+    releases.push(llm.registerConfigurableProviders([{
+      provider: CURSOR_PROVIDER,
+      displayName: CURSOR_PROVIDER_NAME,
+      settingsNs: CURSOR_PLUGIN_ID,
+      settingsPath: [],
+      declared: false,
+    }]))
+    releases.push(llm.registerModelDiscovery(CURSOR_PLUGIN_ID, discover))
+    return {
+      dispose() {
+        for (const release of releases.splice(0)) {
+          try { release() } catch {
+            // 宿主卸载时句柄可能已经放过一次。
+          }
+        }
+      },
+      notify() {
+        adapterHandle.replace([CURSOR_PROVIDER])
+      },
+    }
+  } catch (error) {
+    for (const release of releases.splice(0)) {
+      try { release() } catch {
+        // 回滚时句柄可能已经无效。原始登记错误继续抛出。
+      }
+    }
+    throw error
+  }
+}
+
+/** 让宿主上下文上的 llm 服务满足登记接口。 */
+export function llmHostOf(ctx: Context): CursorLlmHost {
+  return ctx.llm
+}

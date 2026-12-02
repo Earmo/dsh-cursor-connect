@@ -1,0 +1,9 @@
+{
+  "name": "dsh-cursor-connect-poc-sdk-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Minimal package installed through the DSH plugin installer to check the Windows native optional dependency of @cursor/sdk.",
+  "dependencies": {
+    "@cursor/sdk": "~1.4"
+  }
+}
