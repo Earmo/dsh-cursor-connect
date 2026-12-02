@@ -6,7 +6,8 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import { cursorCliAvailable, locateCursorCliEntry } from '../src/cursor-cli.ts'
 
 function makeTestRoot(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cursor-cli-')))
+  // 与定位器的原生 realpath 一致，统一 Windows 临时目录的短名称和大小写。
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'cursor-cli-')))
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   return root
 }

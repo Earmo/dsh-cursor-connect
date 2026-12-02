@@ -2,7 +2,7 @@
   "name": "dsh-cursor-connect",
   "displayName": "DSH Cursor Connect",
   "description": "把 Cursor 的模型接入 DeepSeek Harness。支持 Cursor 账号登录或 API Key。设置页可以探测连通性、选择模型，并在 DSH 流式对话中把工具调用交回宿主执行。",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",
