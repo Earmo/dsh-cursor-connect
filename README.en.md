@@ -45,7 +45,7 @@ Unloading the plugin closes chat connections that are still waiting for credenti
 ### Install from a Release (recommended)
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.9/dsh-cursor-connect-1.1.9.tgz
+dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.10/dsh-cursor-connect-1.1.10.tgz
 ```
 
 Restart the DSH process for that profile afterwards. The prebuilt package includes the plugin artifacts; the package manager installs the Cursor SDK and its native platform package.
@@ -92,6 +92,7 @@ When the active source is plugin settings or the local vault, opening settings s
 If the probe request fails or returns an invalid response, the card reports that connectivity could not be confirmed. A successful retry shows the new result.
 If clearing the key is not confirmed within 5 seconds, the card checks the current status without resending the clear request. It shows the status as unknown if the check fails.
 A browser timeout does not cancel a write that DSH has already accepted. If the host write stays pending, reloading the plugin preserves the write order. Check the key status after DSH recovers or restarts.
+Changing the active key cancels calls tied to the previous identity, including prepared calls that have not started sending. Saving the same key again does not cancel chats.
 
 ### Model catalog
 
@@ -100,13 +101,14 @@ A browser timeout does not cancel a write that DSH has already accepted. If the 
 - Max mode is a per-model switch and is off by default. While it is off, values that exist only in Max variants are neither shown nor sent.
 - Thinking levels depend on the current context tier, Max setting, and other parameters. When the catalog declares a thinking level only through variants, the selected variant-derived values must match a single variant. Independently declared values remain available subject to Max restrictions.
 - Changing a parameter resets an unavailable thinking level to the default in the draft. If the default level is unavailable, the first compatible level applies. Variant defaults that do not fit can be omitted. Explicit choices are still validated. Saving and chat both reject explicitly selected thinking combinations absent from the catalog. While Max is off, they also reject explicitly selected Max-only context tiers or other parameter values on enabled models.
+- The saved thinking level is exposed to DSH as that model's default. When neither the session nor its inherited host default specifies a level, the picker shows the effective level and requests use the same default. A manual session choice takes precedence, including explicitly disabling thinking. With "Use the default" selected in the card, the default variant's compatible level applies, or the first compatible level if that default is unavailable.
 - Image input is on by default only for models in the measured check table; the table is empty for now, so it starts off for every model. You can turn it on per model, and that choice survives catalog refreshes.
 
 ## Usage
 
 ### Chat from the model picker
 
-After you select and save models in the settings card, pick a model with the Cursor label in the model picker and chat. Stopping a response also cancels the run on the Cursor side. Usage (input, output, cache reads) goes to DSH's built-in meter, including the share caused by Cursor's built-in system prompt. Tool handoff reports the usage already received, and later responses in the same run report only the increase. Tool handoffs and successful completions preserve valid reasoning token counts reported by the SDK, including explicit zero. Output usage already includes reasoning tokens.
+After you select and save models in the settings card, pick a model whose provider is Cursor and chat; pickers may show the provider as a group, text, or label. Stopping a response also cancels the run on the Cursor side. Usage (input, output, cache reads) goes to DSH's built-in meter, including the share caused by Cursor's built-in system prompt. Tool handoff reports the usage already received, and later responses in the same run report only the increase. Tool handoffs and successful completions preserve valid reasoning token counts reported by the SDK, including explicit zero. Output usage already includes reasoning tokens.
 
 ### Delegation is disabled
 
@@ -180,7 +182,8 @@ See the [privacy notes](docs/PRIVACY.md) for the full picture.
 - Each profile stores one Cursor account sign-in. Expiration is returned by the SDK, and you must sign in again after it expires. Cursor controls account permissions and key issuance. Sign-out clears local account credentials and rewrites the record while retaining the selected authentication mode, without automatically falling back to an API key. Revoke the key in the Cursor Dashboard.
 - `@cursor/sdk` is still in beta, and API changes may require plugin updates.
 - The settings card shows the detected SDK version even without an API key. If no version is detected, installation is unconfirmed. This does not check native SDK dependencies or connectivity to Cursor.
-- Card filtering, save validation, and the parameters sent to the SDK pass tests with a simulated catalog. Agreement between the live DSH settings page and model picker has not been verified.
+- A default thinking level is displayed only when it maps exactly to a DSH-supported level and the parameter combination is valid. SDK-specific levels are still handled by the plugin when sending; the picker may continue to show `Default`. DSH saves the last model or effort selection as its host default, so new sessions may inherit an explicit level. Selecting a model may save its then-current default even without manually changing the effort. The plugin does not overwrite these existing or inherited levels with a new card default.
+- Card filtering, save validation, and the parameters sent to the SDK pass tests with a simulated catalog. Host resolution and local loopback tests cover per-model defaults, manual session overrides, and explicit thinking disablement; agreement between the live DSH settings page and model picker has not been verified.
 - The CI configuration covers Ubuntu and Windows. A passing local check does not establish that both CI jobs passed; verify the results for the revision being delivered. macOS remains untested.
 
 ## Documentation

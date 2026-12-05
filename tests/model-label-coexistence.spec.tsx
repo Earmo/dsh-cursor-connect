@@ -121,6 +121,7 @@ function cursorCatalog() {
     shim: {
       baseUrl: 'http://127.0.0.1:9',
       secret: 'fixture-loopback-token',
+      identitySignal: new AbortController().signal,
       captureAdapterRequest: () => { throw new Error('标签测试不得发送模型请求') },
     },
     models: () => names.map((name, index) => ({ id: index === 0 ? 'default' : 'aux', name, contextTokens: 200_000 })),

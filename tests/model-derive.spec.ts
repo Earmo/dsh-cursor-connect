@@ -96,6 +96,57 @@ describe('模型目录派生', () => {
     expect(runtime?.thinkingLevelMap).toMatchObject({ low: 'low', high: 'high', off: 'off', medium: null })
   })
 
+  it.each([
+    { saved: undefined, expected: 'low' },
+    { saved: 'high', expected: 'high' },
+    { saved: 'off', expected: 'off' },
+    { saved: ' high ', expected: 'high' },
+    { saved: 'missing', expected: 'low' },
+  ])('运行时默认档位与发送选择一致：保存 $saved，采用 $expected', ({ saved, expected }) => {
+    const settings: CursorModelSettings = {
+      ...emptyModelSettings(),
+      selectionSaved: true,
+      enabledModelIds: ['composer-2.5'],
+      thinkingByModel: saved === undefined ? {} : { 'composer-2.5': saved },
+    }
+    expect(runtimeModels([composer], settings)[0]).toHaveProperty('defaultThinkingLevel', expected)
+    expect(buildSelection(composer, settings).params?.find(param => param.id === 'effort')?.value).toBe(expected)
+  })
+
+  it('非标准档位不伪造默认值，未声明思考能力的模型也不提供默认档位', () => {
+    const custom = listed('custom', {
+      parameters: [{ id: 'effort', values: [{ value: 'low' }, { value: 'adaptive' }] }],
+      variants: [{ isDefault: true, params: [{ id: 'effort', value: 'adaptive' }] }],
+    })
+    const settings: CursorModelSettings = {
+      ...emptyModelSettings(),
+      selectionSaved: true,
+      enabledModelIds: ['custom', 'plain'],
+    }
+    for (const model of runtimeModels([custom, listed('plain')], settings)) {
+      expect(model).not.toHaveProperty('defaultThinkingLevel')
+    }
+    expect(buildSelection(custom, settings).params).toEqual([{ id: 'effort', value: 'adaptive' }])
+  })
+
+  it('不把发送时会拒绝的保存组合广告成有效默认档位', () => {
+    const thinker = listed('conflict', {
+      variants: [
+        { isDefault: true, params: [{ id: 'context', value: '200k' }, { id: 'effort', value: 'low' }] },
+        { params: [{ id: 'context', value: '1m' }, { id: 'effort', value: 'high' }] },
+      ],
+    })
+    const settings: CursorModelSettings = {
+      ...emptyModelSettings(),
+      selectionSaved: true,
+      enabledModelIds: ['conflict'],
+      contextByModel: { conflict: '200k' },
+      thinkingByModel: { conflict: 'high' },
+    }
+    expect(buildSelection(thinker, settings).unmatchedThinkingCombination).toBe(true)
+    expect(runtimeModels([thinker], settings)[0]).not.toHaveProperty('defaultThinkingLevel')
+  })
+
   it('Max 关闭时不采用只存在于 Max 变体里的参数', () => {
     const settings: CursorModelSettings = {
       ...emptyModelSettings(),
@@ -364,7 +415,14 @@ describe('模型目录派生', () => {
       enabledModelIds: ['thinker'],
       thinkingByModel: { thinker: 'high' },
     }
-    expect(runtimeModels([thinker], settings)[0]?.thinkingLevelMap).toMatchObject({ low: 'low', high: null })
+    expect(runtimeModels([thinker], settings)[0]).toMatchObject({
+      thinkingLevelMap: { low: 'low', high: null },
+      defaultThinkingLevel: 'low',
+    })
+    expect(runtimeModels([thinker], { ...settings, maxModeModelIds: ['thinker'] })[0]).toMatchObject({
+      thinkingLevelMap: { low: 'low', high: 'high' },
+      defaultThinkingLevel: 'high',
+    })
     expect(buildSelection(thinker, settings).params).toEqual([{ id: 'effort', value: 'low' }])
     const row = modelsDto([thinker], settings, 'ok').models[0]
     if (row === undefined) throw new Error('missing thinker row')

@@ -10,7 +10,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Context } from '@deepseek-ai/cordis'
-import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmAdapter,
@@ -18,6 +18,7 @@ import type {
   LlmDiscoveredModel,
   LlmModelDiscoveryRequest,
   LlmModelInfo,
+  LlmResolvedModelInfo,
   PreparedAdapterCall,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
@@ -29,7 +30,8 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import type { CatalogModel } from './catalog.ts'
 import { maxOutputTokens } from './catalog.ts'
 import { classifyCursorChatFailure } from './chat-error.ts'
-import { CURSOR_ADAPTER_REQUEST_HEADER, type CursorShim } from './shim.ts'
+import type { CursorModelSelection } from './chat-runtime.ts'
+import { CURSOR_ADAPTER_REQUEST_HEADER, type CursorAdapterModelSnapshot, type CursorShim } from './shim.ts'
 import { CURSOR_PLUGIN_ID } from './status-paths.ts'
 import { dataUrlImage, TOOL_RESULT_IMAGE_NOTE } from './transcript.ts'
 
@@ -58,7 +60,19 @@ const authContext: AuthContext = {
   async fileExists() { return false },
 }
 
-export type CursorAdapterSource = Pick<CursorShim, 'baseUrl' | 'secret' | 'captureAdapterRequest'>
+export type CursorAdapterSource = Pick<CursorShim, 'baseUrl' | 'secret' | 'identitySignal' | 'captureAdapterRequest'>
+
+interface CursorRequestScope {
+  requestId: string
+  reasoningEffort: GenerateOptions['reasoningEffort']
+}
+
+interface CursorModelScope {
+  readonly identitySignal: AbortSignal
+  run<T>(callback: () => T): T
+  model(provider: string, id: string): CatalogModel | undefined
+  selection: ((model: string) => (reasoningEffort?: string) => CursorModelSelection) | undefined
+}
 
 /**
  * 适配器读的是活目录。shim 端口要等监听成功后才写进模型的 baseUrl。
@@ -66,12 +80,14 @@ export type CursorAdapterSource = Pick<CursorShim, 'baseUrl' | 'secret' | 'captu
 export function createCursorAdapter(source: {
   shim: CursorAdapterSource
   models: () => readonly CatalogModel[]
+  prepareSelection?: (model: string) => (reasoningEffort?: string) => CursorModelSelection
   resolveAttachments?: PiAiAdapterOptions['resolveAttachments']
 }): PiAiAdapter {
-  const buildModels = (): Model<'openai-completions'>[] => {
+  const modelScope = new AsyncLocalStorage<readonly Model<'openai-completions'>[]>()
+  const buildModels = (catalog: readonly CatalogModel[] = source.models()): Model<'openai-completions'>[] => {
     if (source.shim.baseUrl === '') return []
     const baseUrl = `${source.shim.baseUrl}/v1`
-    return source.models().map(model => ({
+    return catalog.map(model => ({
       id: model.id,
       name: model.name,
       api: 'openai-completions' as const,
@@ -90,7 +106,7 @@ export function createCursorAdapter(source: {
     }))
   }
 
-  const requestScope = new AsyncLocalStorage<string>()
+  const requestScope = new AsyncLocalStorage<CursorRequestScope>()
   const base = createProvider({
     id: CURSOR_PROVIDER,
     name: CURSOR_PROVIDER_NAME,
@@ -114,7 +130,7 @@ export function createCursorAdapter(source: {
 
   const provider: Provider<'openai-completions'> = {
     ...base,
-    getModels: () => buildModels(),
+    getModels: () => [...(modelScope.getStore() ?? buildModels())],
   }
 
   const profile: ResolvedPiAiProviderProfile = {
@@ -141,15 +157,25 @@ export function createCursorAdapter(source: {
       return headers
     },
     ...source.resolveAttachments === undefined ? {} : { resolveAttachments: source.resolveAttachments },
-  }, requestScope, source.shim)
+  }, requestScope, source.shim, () => {
+    const catalog = source.models()
+    const models = buildModels(catalog)
+    return {
+      identitySignal: source.shim.identitySignal,
+      run: callback => modelScope.run(models, callback),
+      model: (provider, id) => provider === CURSOR_PROVIDER ? catalog.find(model => model.id === id) : undefined,
+      selection: source.prepareSelection,
+    }
+  })
 }
 
 /** 直接调用和宿主准备的调用共用工具结果过滤、回合取消和用量映射。 */
 class CursorPiAiAdapter extends PiAiAdapter {
   constructor(
     options: PiAiAdapterOptions,
-    private readonly requestScope: AsyncLocalStorage<string>,
+    private readonly requestScope: AsyncLocalStorage<CursorRequestScope>,
     private readonly shim: CursorAdapterSource,
+    private readonly captureModels: () => CursorModelScope,
   ) {
     super(options)
   }
@@ -163,26 +189,57 @@ class CursorPiAiAdapter extends PiAiAdapter {
     }))
   }
 
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    return (await this.prepareCall(provider, model, signal)).model
+  }
+
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    return this.streamWithRequest(super.stream(deduplicateToolResultBatches(options)), options.signal)
+    const models = this.captureModels()
+    const model = models.model(options.provider, options.model)
+    const snapshot = modelSnapshot(model, models.selection)
+    const request = withDefaultThinking(options, model?.defaultThinkingLevel)
+    return this.streamWithRequest(super.stream(deduplicateToolResultBatches(request)), request, models, snapshot)
   }
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
-    const prepared = await super.prepareCall(provider, model, signal)
+    // 默认档位、能力目录和 SDK 参数共同捕获，避免延迟派发时与新设置混用。
+    const models = this.captureModels()
+    const catalogModel = models.model(provider, model)
+    const snapshot = modelSnapshot(catalogModel, models.selection)
+    const defaultLevel = catalogModel?.defaultThinkingLevel
+    const prepared = await models.run(() => super.prepareCall(provider, model, signal))
+    const info = prepared.model
+    const reasoning = info.reasoning
+    const defaultEffort = reasoning?.efforts.find(effort => effort.id === defaultLevel)?.id
     return {
       ...prepared,
-      stream: options => this.streamWithRequest(prepared.stream(deduplicateToolResultBatches(options)), options.signal),
+      model: reasoning === undefined || defaultEffort === undefined
+        ? info
+        : { ...info, reasoning: { ...reasoning, defaultEffort } },
+      stream: options => {
+        const request = withDefaultThinking(options, defaultEffort)
+        return this.streamWithRequest(prepared.stream(deduplicateToolResultBatches(request)), request, models, snapshot)
+      },
     }
   }
 
-  private async *streamWithRequest(stream: AsyncIterable<StreamChunk>, signal: AbortSignal | undefined): AsyncGenerator<StreamChunk> {
+  private async *streamWithRequest(
+    stream: AsyncIterable<StreamChunk>,
+    options: GenerateOptions,
+    models: CursorModelScope,
+    snapshot: CursorAdapterModelSnapshot | undefined,
+  ): AsyncGenerator<StreamChunk> {
     const iterator = stream[Symbol.asyncIterator]()
-    // 保留宿主回合的信号。pi-ai 的流结束时会取消它自己的信号。
-    const capture = this.shim.captureAdapterRequest(signal)
+    // 保留准备时身份和宿主回合的信号。pi-ai 的流结束时会取消它自己的信号。
+    const signal = options.signal === undefined
+      ? models.identitySignal
+      : AbortSignal.any([options.signal, models.identitySignal])
+    const capture = this.shim.captureAdapterRequest(signal, snapshot)
+    const scope: CursorRequestScope = { requestId: capture.requestId, reasoningEffort: options.reasoningEffort }
     try {
       while (true) {
         // 宿主按需迭代，ProviderStreams 在消费流时才开始工作。
-        const result = await this.requestScope.run(capture.requestId, () => iterator.next())
+        const result = await models.run(() => this.requestScope.run(scope, () => iterator.next()))
         if (result.done) return
         const chunk = result.value
         if (chunk.type === 'finish' && chunk.reason.kind === 'error'
@@ -214,6 +271,26 @@ class CursorPiAiAdapter extends PiAiAdapter {
   }
 }
 
+/** 未接入目录的适配器调用保留 shim 原有解析行为。 */
+function modelSnapshot(
+  model: CatalogModel | undefined,
+  prepare: CursorModelScope['selection'],
+): CursorAdapterModelSnapshot | undefined {
+  if (model === undefined || prepare === undefined) return undefined
+  return {
+    modelId: model.id,
+    contextTokens: model.contextTokens,
+    supportsImages: model.supportsImages === true,
+    selection: prepare(model.id),
+  }
+}
+
+/** 会话手动档位始终优先，直接调用适配器也使用相同的模型默认值。 */
+function withDefaultThinking(options: GenerateOptions, defaultLevel: string | undefined): GenerateOptions {
+  if (options.reasoningEffort !== undefined || defaultLevel === undefined) return options
+  return { ...options, reasoningEffort: ReasoningEffortId(defaultLevel) }
+}
+
 /** 同批每个调用只保留首份结果，文本、图片和失败状态一起保留或排除。 */
 function deduplicateToolResultBatches(options: GenerateOptions): GenerateOptions {
   const seen = new Set<string>()
@@ -230,18 +307,23 @@ function deduplicateToolResultBatches(options: GenerateOptions): GenerateOptions
 }
 
 /** 写回工具失败标记，并让同一次回环响应关联到当前适配器调用。 */
-function cursorProviderStreams(streams: ProviderStreams, requestScope: AsyncLocalStorage<string>): ProviderStreams {
+function cursorProviderStreams(streams: ProviderStreams, requestScope: AsyncLocalStorage<CursorRequestScope>): ProviderStreams {
   const cursorOptions = (context: TranscriptContext, options?: StreamOptions): StreamOptions => {
-    const requestId = requestScope.getStore()
+    const scope = requestScope.getStore()
     return {
       ...options,
-      ...requestId === undefined ? {} : {
-        headers: { ...options?.headers, [CURSOR_ADAPTER_REQUEST_HEADER]: requestId },
+      ...scope === undefined ? {} : {
+        headers: { ...options?.headers, [CURSOR_ADAPTER_REQUEST_HEADER]: scope.requestId },
       },
       async onPayload(payload, current) {
         // pi-ai 的 OpenAI 序列化会丢掉 toolResult.isError，重建文本需要这个标记。
         const replaced = await options?.onPayload?.(payload, current)
-        return annotateFailedTools(replaced ?? payload, context)
+        const annotated = annotateFailedTools(replaced ?? payload, context)
+        // pi-ai 把未指定与显式 off 合并处理；回环必须保留两者的区别，才能跟随插件默认。
+        if (scope === undefined || scope.reasoningEffort !== undefined
+          || typeof annotated !== 'object' || annotated === null || !('reasoning_effort' in annotated)) return annotated
+        const { reasoning_effort: _effort, ...rest } = annotated
+        return rest
       },
     }
   }

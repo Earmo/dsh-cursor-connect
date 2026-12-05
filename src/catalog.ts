@@ -91,9 +91,16 @@ export class CursorCatalog {
   }
 
   selectionFor(modelId: string, reasoningEffort?: string): CursorModelSelection {
+    return this.prepareSelection(modelId)(reasoningEffort)
+  }
+
+  /** 捕获本次调用的目录与设置，延后收到会话档位时仍在同一组合中解析。 */
+  prepareSelection(modelId: string): (reasoningEffort?: string) => CursorModelSelection {
     const model = this.listed.find(item => item.id === modelId)
-    if (model === undefined || isRouterModelId(model.id)) return { id: modelId }
-    return buildSelection(model, this.currentSettings(), reasoningEffort)
+    const settings = this.currentSettings()
+    return reasoningEffort => model === undefined || isRouterModelId(model.id)
+      ? { id: modelId }
+      : buildSelection(model, settings, reasoningEffort)
   }
 
   /** Key 被清除后目录不再对外提供模型。进行中的刷新也不会再写回。 */

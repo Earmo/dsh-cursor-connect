@@ -44,8 +44,17 @@ export const DEFAULT_REBUILD_MARK_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_REBUILD_MARK_LIMIT = 64
 export const CURSOR_ADAPTER_REQUEST_HEADER = 'x-dsh-cursor-request-id'
 
+/** 适配器准备调用时捕获的模型组合，不从 HTTP 正文接受。 */
+export interface CursorAdapterModelSnapshot {
+  modelId: string
+  contextTokens: number
+  supportsImages: boolean
+  selection: (reasoningEffort?: string) => CursorModelSelection
+}
+
 interface AdapterRequest {
   readonly signal: AbortSignal | undefined
+  readonly model: CursorAdapterModelSnapshot | undefined
   reasoningTokens: number | undefined
 }
 
@@ -60,10 +69,12 @@ export interface CursorShim {
   readonly baseUrl: string
   readonly secret: string
   readonly port: number
+  /** 捕获当前身份，身份切换后旧信号取消，延迟派发不可借用新身份。 */
+  readonly identitySignal: AbortSignal
   /** 回环 MCP 的根地址，路径里带令牌。ready 成功之后才可用。 */
   readonly mcpUrl: string
   /** 关联宿主的回合信号与本次响应的推理明细。适配器结束读取时释放。 */
-  captureAdapterRequest(signal?: AbortSignal): CursorAdapterRequestCapture
+  captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot): CursorAdapterRequestCapture
   invalidateIdentity?(): void
   close(): Promise<void>
 }
@@ -263,10 +274,11 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     for (const run of starting) stopStarting(run)
   }
 
-  function captureAdapterRequest(signal?: AbortSignal): CursorAdapterRequestCapture {
+  function captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot): CursorAdapterRequestCapture {
     const requestId = randomUUID()
     const captured: AdapterRequest = {
       signal: signal === undefined ? identity.signal : AbortSignal.any([signal, identity.signal]),
+      model,
       reasoningTokens: undefined,
     }
     if (!closeRequested) {
@@ -336,7 +348,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
   }
 
   async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const signal = adapterRequestFor(req)?.signal ?? identity.signal
+    const adapterRequest = adapterRequestFor(req)
+    const signal = adapterRequest?.signal ?? identity.signal
     let raw: string
     try {
       raw = await readHttpBody(req, limit)
@@ -385,14 +398,15 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       return
     }
     const sessionId = requestSessionId(req)
-    const supportsImages = options.supportsImages?.(modelId) === true
+    const snapshot = adapterRequest?.model?.modelId === modelId ? adapterRequest.model : undefined
+    const supportsImages = snapshot?.supportsImages ?? (options.supportsImages?.(modelId) === true)
     const trailingMessages = continuationToolMessages(messages)
     const trailing = collectToolResults(trailingMessages, supportsImages)
     const current = trailing.length > 0 ? trailing : collectToolResults(messages, supportsImages)
     const matched = findSession(sessions, current)
     const readImages = latestUserImages(messages)
     const images = readImages.images
-    const contextTokens = options.contextTokens(modelId)
+    const contextTokens = snapshot?.contextTokens ?? options.contextTokens(modelId)
     const rebuilt = rebuildTranscript(messages, contextTokens)
     if (readImages.invalid) {
       writeJson(res, 400, { error: { message: 'image could not be read', code: 'invalid_request_error' } })
@@ -412,7 +426,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     }
     const effort = requestReasoningEffort(body)
     const request = effort === undefined ? {} : { reasoningEffort: effort }
-    const selection = options.modelSelection?.(modelId, request) ?? { id: modelId }
+    const selection = snapshot?.selection(effort) ?? options.modelSelection?.(modelId, request) ?? { id: modelId }
     if (selection.unmatchedThinkingCombination === true) {
       writeJson(res, 400, { error: { message: 'model thinking combination is not declared', code: 'invalid_request_error' } })
       return
@@ -1267,6 +1281,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     get baseUrl() { return baseUrl },
     get secret() { return secret },
     get port() { return port },
+    get identitySignal() { return identity.signal },
     get mcpUrl() { return bridge.url },
     captureAdapterRequest,
     invalidateIdentity,

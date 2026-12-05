@@ -54,6 +54,8 @@ export interface RuntimeModel {
   contextTokens: number
   supportsImages?: boolean
   thinkingLevelMap?: ThinkingLevelMap
+  /** 当前设置实际发送的档位；仅在能对应宿主可选档位且组合有效时提供。 */
+  defaultThinkingLevel?: keyof ThinkingLevelMap
 }
 
 export interface CursorModelSettings {
@@ -444,7 +446,7 @@ function otherParameters(model: CursorListedModel, thinkingId: string | undefine
 function thinkingLevelMap(values: readonly ParamValue[]): ThinkingLevelMap | undefined {
   const names = new Set(values.map(item => item.value))
   const supported = DSH_THINKING_LEVELS.filter(level => names.has(level))
-  if (supported.length === 0) return undefined
+  if (supported.length === 0 && !names.has('off')) return undefined
   const map: ThinkingLevelMap = {}
   for (const level of DSH_THINKING_LEVELS) map[level] = names.has(level) ? level : null
   map.off = names.has('off') ? 'off' : null
@@ -596,7 +598,16 @@ export function runtimeModels(
       supportsImages: row.imageEnabled,
     }
     const map = thinkingLevelMap(draftThinkingChoices(row, settings))
-    if (map !== undefined) runtime.thinkingLevelMap = map
+    if (map !== undefined) {
+      runtime.thinkingLevelMap = map
+      // 复用请求的组合解析，避免把不兼容的保存值或另一档回退值显示成默认。
+      const selection = buildSelectionForRow(row, settings)
+      if (selection.unmatchedThinkingCombination !== true && (selection.omittedParamIds?.length ?? 0) === 0) {
+        const value = selection.params?.find(param => param.id === row.thinking?.id)?.value
+        const level = (['off', ...DSH_THINKING_LEVELS] as const).find(level => map[level] === value && value !== undefined)
+        if (level !== undefined) runtime.defaultThinkingLevel = level
+      }
+    }
     return [runtime]
   })
 }
@@ -849,7 +860,14 @@ export function buildSelection(
   settings: CursorModelSettings,
   requestEffort?: string,
 ): CursorModelSelection {
-  const row = modelRow(model, settings, true)
+  return buildSelectionForRow(modelRow(model, settings, true), settings, requestEffort)
+}
+
+function buildSelectionForRow(
+  row: CursorModelRowDto,
+  settings: CursorModelSettings,
+  requestEffort?: string,
+): CursorModelSelection {
   const values = omitMaxOnlyChoices(row.thinking?.values ?? [], row.maxEnabled)
   const wanted = matchValue(requestEffort, values) ?? matchValue(settings.thinkingByModel[row.id], values)
   const requested = wanted === undefined ? undefined : resolveDraftParams(row, settings, wanted)

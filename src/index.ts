@@ -77,6 +77,13 @@ export function apply(ctx: Context, config: Config): void {
   let disposed = false
   // 已卸载的设置引用可能保留旧值，迟到的状态请求不能将其写回保管库。
   const settingsKey = (): string | undefined => disposed ? undefined : readCursorSettingsValue(config.apiKey)
+  let observedApiKey = trimmedCursorKey(process.env.CURSOR_API_KEY)
+  let observedVaultKey: string | undefined
+  try {
+    observedApiKey = settingsKey() ?? observedApiKey
+  } catch {
+    // 启动状态读取会记录受控错误；初始化观察值不能让 apply 同步抛出凭据错误。
+  }
   const credentialWrites = cursorCredentialWritesOf(ctx)
   const profileDirectory = ctx.get === undefined ? undefined : profileDirectoryOf(ctx.get('profileContext'))
   const auth = new CursorAuth({
@@ -92,14 +99,25 @@ export function apply(ctx: Context, config: Config): void {
     },
   })
 
+  // 记录真实保管库值；上次使用的 Key 可能尚未镜像，不能作为清空设置后的回退值。
+  const observeVault = async (signal?: AbortSignal): Promise<void> => {
+    observedVaultKey = await readCursorVault(process.env, signal)
+    settingsIdentityChanged()
+  }
+
   // 镜像和保存路由串行，避免先前的镜像写入在清除后重新创建旧 Key。
   const syncVault = (signal?: AbortSignal): Promise<void> => credentialWrites.mirror(async () => {
     if (signal?.aborted) return
+    await observeVault(signal)
     const current = settingsKey()
-    if (current === undefined) return
-    if (await readCursorVault(process.env, signal) === current) return
-    if (signal?.aborted || settingsKey() !== current) return
-    await writeCursorVault(current)
+    if (current === undefined || observedVaultKey === current) return
+    if (signal?.aborted) return
+    try {
+      await writeCursorVault(current)
+    } finally {
+      // 写入可能在设置已清空后才完成；即使原调用已取消，也要确认实际写入结果。
+      await observeVault()
+    }
   })
 
   const opened = async (signal?: AbortSignal): Promise<OpenedCursorCredential & { generation: number, mode: CursorAuthMode | null }> => {
@@ -117,8 +135,10 @@ export function apply(ctx: Context, config: Config): void {
     }
     await syncVault(signal)
     signal?.throwIfAborted()
-    const legacy = await openCursorCredential({ settingsKey: settingsKey(), sdkVersion }, signal)
-    return await isCurrent(generation) ? { ...legacy, generation, mode } : empty
+    const currentSettingsKey = settingsKey()
+    const legacy = await openCursorCredential({ settingsKey: currentSettingsKey, sdkVersion }, signal)
+    if (!await isCurrent(generation)) return empty
+    return { ...legacy, generation, mode }
   }
 
   const currentStatus = async (): Promise<CursorStatusDto> => ({
@@ -162,9 +182,24 @@ export function apply(ctx: Context, config: Config): void {
     modelSelection: (modelId, request) => catalog.selectionFor(modelId, request.reasoningEffort),
     supportsImages: modelId => catalog.supportsImages(modelId),
   })
+  // settingsScope 直接提交 volatile 配置，不经过本插件的保存路由。
+  const settingsIdentityChanged = (): void => {
+    if (disposed) return
+    // 比较实际优先级；清空设置时单独使用已确认的保管库值。
+    const effective = settingsKey() ?? trimmedCursorKey(process.env.CURSOR_API_KEY) ?? observedVaultKey
+    if (effective === observedApiKey) return
+    observedApiKey = effective
+    if (auth.snapshot().status.mode === 'api-key') shim.invalidateIdentity?.()
+  }
+  // loader 由宿主提供，避免为监听引入运行时依赖。
+  const onLoaderUpdate = ctx.on as (event: 'loader/volatile-update', listener: () => void) => () => boolean
+  const unlisten = onLoaderUpdate?.call(ctx, 'loader/volatile-update', settingsIdentityChanged)
+  ctx.effect(() => () => { unlisten?.() })
+
   const chatAdapter = createCursorAdapter({
     shim,
     models: () => catalog.current(),
+    prepareSelection: modelId => catalog.prepareSelection(modelId),
     resolveAttachments: () => attachmentStoreFrom(ctx.get('attachments')),
   })
   let registration: CursorProviderRegistration | undefined
@@ -319,12 +354,25 @@ export function apply(ctx: Context, config: Config): void {
         const settings = ctx.settings
         const namespace = settingsNamespace(settings)
         await credentialWrites.change(async () => {
-          if (trimmed === undefined) {
-            await settings.mutate(namespace, [{ op: 'unset', path: ['apiKey'] }])
-            await clearCursorVault()
-          } else {
-            await settings.mutate(namespace, [{ op: 'set', path: ['apiKey'], value: trimmed }])
-            await writeCursorVault(trimmed)
+          const before = disposed ? undefined : (await openCursorCredential({
+            settingsKey: settingsKey(), sdkVersion: runtime.version(),
+          })).apiKey
+          const after = trimmed ?? trimmedCursorKey(process.env.CURSOR_API_KEY)
+          const changesIdentity = before !== after
+          // 同值重存不取消对话；真实变更在写入前后均隔离旧调用。
+          if (changesIdentity && !disposed && auth.snapshot().status.mode === 'api-key') shim.invalidateIdentity?.()
+          try {
+            if (trimmed === undefined) {
+              await settings.mutate(namespace, [{ op: 'unset', path: ['apiKey'] }])
+              await clearCursorVault()
+            } else {
+              await settings.mutate(namespace, [{ op: 'set', path: ['apiKey'], value: trimmed }])
+              await writeCursorVault(trimmed)
+            }
+          } finally {
+            // 包含部分写入失败；等待期间新建的调用也不能跨越这次凭据变更。
+            if (changesIdentity && !disposed && auth.snapshot().status.mode === 'api-key') shim.invalidateIdentity?.()
+            if (!disposed) await observeVault()
           }
         })
         const { status } = await auth.read()

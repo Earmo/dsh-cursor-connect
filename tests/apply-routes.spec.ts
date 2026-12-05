@@ -20,10 +20,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { createMessage } from '@deepseek-ai/dsh-llm'
+import type { PreparedAdapterCall } from '@deepseek-ai/dsh-llm'
 import { redactSecrets } from '@deepseek-ai/dsh-settings'
 import type z from '@deepseek-ai/schemastery'
 import type { CursorChatRuntime } from '../src/chat-runtime.ts'
 import { clearCursorVault, cursorVaultPath, readCursorVault, writeCursorVault } from '../src/credentials.ts'
+import { writeCursorApiKey } from '../src/client/settings-write.ts'
 import { apply, attachmentStoreFrom, Config } from '../src/index.ts'
 import { createCursorSdkRuntime } from '../src/sdk-runtime.ts'
 import {
@@ -43,6 +45,7 @@ type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
 interface HostAdapter {
   stream(input: { provider: string, model: string, messages: readonly unknown[] }): AsyncIterable<unknown>
+  prepareCall(provider: string, model: string): Promise<PreparedAdapterCall>
 }
 
 interface HostDouble {
@@ -465,6 +468,218 @@ describe('插件挂上凭据路由', () => {
     const probe = await sendLoopback(port, { path: CURSOR_PROBE_PATH, method: 'POST', headers: owner })
     expect(JSON.parse(probe.body)).toMatchObject({ kind: 'missing-key' })
     expect(listModels).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { direct: true, duringSave: false, failWrite: false, viaScope: false, sameKey: false },
+    { direct: false, duringSave: false, failWrite: false, viaScope: false, sameKey: false },
+    { direct: true, duringSave: true, failWrite: false, viaScope: false, sameKey: false },
+    { direct: false, duringSave: true, failWrite: false, viaScope: false, sameKey: false },
+    { direct: true, duringSave: true, failWrite: true, viaScope: false, sameKey: false },
+    { direct: false, duringSave: true, failWrite: true, viaScope: false, sameKey: false },
+    { direct: true, duringSave: false, failWrite: false, viaScope: true, sameKey: false },
+    { direct: false, duringSave: false, failWrite: false, viaScope: true, sameKey: false },
+    { direct: true, duringSave: false, failWrite: false, viaScope: false, sameKey: true },
+    { direct: false, duringSave: false, failWrite: false, viaScope: false, sameKey: true },
+    { direct: true, duringSave: false, failWrite: false, viaScope: true, sameKey: true },
+    { direct: false, duringSave: false, failWrite: false, viaScope: true, sameKey: true },
+  ])('设置页保存 API Key 的身份隔离，直接调用 $direct，写入中 $duringSave，部分失败 $failWrite，作用域 $viaScope，同值 $sameKey', async ({ direct, duringSave, failWrite, viaScope, sameKey }) => {
+    let apiKey: string | undefined = KEY
+    let volatileUpdate: (() => void) | undefined
+    const replacement = sameKey ? KEY : 'crsr_example_replacement_key_1234'
+    const writing = Promise.withResolvers<void>()
+    const releaseWrite = Promise.withResolvers<void>()
+    await writeCursorVault(KEY)
+    const createLocalAgent = vi.fn<CursorChatRuntime['createLocalAgent']>(async () => ({
+      async send() {
+        return {
+          async *stream() { yield { type: 'assistant', text: '新凭据的离线答复' } },
+          async cancel() {},
+          async wait() { return { status: 'finished' } },
+        }
+      },
+      close() {},
+    }))
+    vi.mocked(createCursorSdkRuntime).mockReturnValueOnce({
+      version: () => '1.4.1',
+      async listModels() { return [variantOnlyThinkingModel] },
+      async listCatalog() { return [variantOnlyThinkingModel] },
+      createLocalAgent,
+      async login() { throw new Error('login is not used in route tests') },
+    })
+    const adapter = Promise.withResolvers<HostAdapter>()
+    const routes = new Map<string, Handler>()
+    apply(useHost({
+      logger: { info() {} },
+      settings: {
+        describe: () => [{ ns: 'dsh-cursor-connect', value: {}, revision: 1 }],
+        async mutate(_ns, ops) {
+          writing.resolve()
+          await releaseWrite.promise
+          const op = ops[0]
+          apiKey = op?.op === 'set' && typeof op.value === 'string' ? op.value : undefined
+          volatileUpdate?.()
+          if (failWrite) throw new Error('test partial write failure')
+        },
+      },
+      on(name, listener) {
+        if (name === 'loader/volatile-update') volatileUpdate = listener
+        return () => { volatileUpdate = undefined; return true }
+      },
+      onAdapter: adapter.resolve,
+      inject(deps, callback) {
+        if (!deps.includes('webServer')) return
+        callback({
+          webServer: { register(route: { path: string, handler: Handler }) { routes.set(route.path, route.handler) } },
+        })
+      },
+    }), pluginConfig({ get: () => apiKey }))
+    const registered = await adapter.promise
+    const port = await listenSaveRoute((req, res) => {
+      const handle = routes.get(req.url ?? '')
+      if (handle === undefined) res.writeHead(404).end()
+      else void handle(req, res)
+    })
+    const refresh = await sendLoopback(port, { path: CURSOR_MODELS_REFRESH_PATH, method: 'POST' })
+    expect(JSON.parse(refresh.body)).toMatchObject({ kind: 'ok', models: [{ id: 'default' }] })
+    const input = {
+      provider: 'cursor', model: 'default',
+      messages: [createMessage({ role: 'user', content: [{ type: 'text', text: '验证凭据切换' }], source: { kind: 'user' } })],
+    }
+    let prepared = !duringSave && !direct ? await registered.prepareCall('cursor', 'default') : undefined
+    let old = !duringSave && direct ? registered.stream(input) : undefined
+    const saving = viaScope
+      ? writeCursorApiKey({
+        async set(_field, value) {
+          if (typeof value !== 'string') throw new Error('expected key string')
+          apiKey = value
+          volatileUpdate?.()
+          return true
+        },
+        async unset() { throw new Error('clear is not used in this case') },
+      }, replacement).then(() => ({ status: 200 }))
+      : sendLoopback(port, {
+        path: CURSOR_SAVE_PATH, method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: replacement }),
+      })
+    try {
+      if (duringSave) {
+        await writing.promise
+        prepared = direct ? undefined : await registered.prepareCall('cursor', 'default')
+        old = direct ? registered.stream(input) : undefined
+      }
+    } finally {
+      releaseWrite.resolve()
+    }
+    const saved = await saving
+    expect(saved.status).toBe(failWrite ? 500 : 200)
+    const stale = old ?? prepared?.stream(input)
+    if (stale === undefined) throw new Error('missing stale stream')
+    const chunks: unknown[] = []
+    for await (const chunk of stale) chunks.push(chunk)
+    expect.soft(createLocalAgent).toHaveBeenCalledTimes(sameKey ? 1 : 0)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: sameKey ? 'stop' : 'error' } })
+    const fresh: unknown[] = []
+    for await (const chunk of registered.stream(input)) fresh.push(chunk)
+    expect(fresh.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(createLocalAgent).toHaveBeenCalledTimes(sameKey ? 2 : 1)
+    expect(createLocalAgent).toHaveBeenCalledWith(expect.objectContaining({ apiKey: replacement }))
+  })
+
+  it.each([
+    { direct: true, restoreSameKey: false, mirrored: false },
+    { direct: false, restoreSameKey: false, mirrored: false },
+    { direct: true, restoreSameKey: true, mirrored: false },
+    { direct: false, restoreSameKey: true, mirrored: false },
+    { direct: true, restoreSameKey: false, mirrored: true },
+    { direct: false, restoreSameKey: false, mirrored: true },
+    { direct: true, restoreSameKey: true, mirrored: true },
+    { direct: false, restoreSameKey: true, mirrored: true },
+  ])('作用域清空 Key 时按真实保管库隔离，直接调用 $direct，同值恢复 $restoreSameKey，已镜像 $mirrored', async ({ direct, restoreSameKey, mirrored }) => {
+    let apiKey: string | undefined = KEY
+    let volatileUpdate: (() => void) | undefined
+    await writeCursorVault(KEY)
+    const createLocalAgent = vi.fn<CursorChatRuntime['createLocalAgent']>(async () => ({
+      async send() {
+        return {
+          async *stream() { yield { type: 'assistant', text: '保管库凭据的离线答复' } },
+          async cancel() {},
+          async wait() { return { status: 'finished' } },
+        }
+      },
+      close() {},
+    }))
+    vi.mocked(createCursorSdkRuntime).mockReturnValueOnce({
+      version: () => '1.4.1',
+      async listModels() { return [variantOnlyThinkingModel] },
+      async listCatalog() { return [variantOnlyThinkingModel] },
+      createLocalAgent,
+      async login() { throw new Error('login is not used in route tests') },
+    })
+    const adapter = Promise.withResolvers<HostAdapter>()
+    const routes = new Map<string, Handler>()
+    apply(useHost({
+      logger: { info() {} },
+      settings: { describe: () => [], async mutate() {} },
+      on(name, listener) {
+        if (name === 'loader/volatile-update') volatileUpdate = listener
+        return () => { volatileUpdate = undefined; return true }
+      },
+      onAdapter: adapter.resolve,
+      inject(deps, callback) {
+        if (!deps.includes('webServer')) return
+        callback({
+          webServer: { register(route: { path: string, handler: Handler }) { routes.set(route.path, route.handler) } },
+        })
+      },
+    }), pluginConfig({ get: () => apiKey }))
+    const registered = await adapter.promise
+    const port = await listenSaveRoute((req, res) => {
+      const handle = routes.get(req.url ?? '')
+      if (handle === undefined) res.writeHead(404).end()
+      else void handle(req, res)
+    })
+    const refresh = await sendLoopback(port, { path: CURSOR_MODELS_REFRESH_PATH, method: 'POST' })
+    expect(JSON.parse(refresh.body)).toMatchObject({ kind: 'ok', models: [{ id: 'default' }] })
+    const scope = {
+      async set(_field: string, value: unknown) {
+        if (typeof value !== 'string') throw new Error('expected key string')
+        apiKey = value
+        volatileUpdate?.()
+        return true
+      },
+      async unset() {
+        apiKey = undefined
+        volatileUpdate?.()
+        return true
+      },
+    }
+    const input = {
+      provider: 'cursor', model: 'default',
+      messages: [createMessage({ role: 'user', content: [{ type: 'text', text: '验证保管库回退' }], source: { kind: 'user' } })],
+    }
+    const replacement = 'crsr_example_replacement_key_1234'
+    await writeCursorApiKey(scope, replacement)
+    if (mirrored) {
+      const status = await sendLoopback(port, { path: CURSOR_STATUS_PATH, method: 'GET' })
+      expect(status.status).toBe(200)
+      expect(await readCursorVault()).toBe(replacement)
+    }
+    const fallbackKey = mirrored ? replacement : KEY
+    const beforeClear = direct ? registered.stream(input) : (await registered.prepareCall('cursor', 'default')).stream(input)
+    await writeCursorApiKey(scope, '')
+    const fallback = direct ? registered.stream(input) : (await registered.prepareCall('cursor', 'default')).stream(input)
+    if (restoreSameKey) await writeCursorApiKey(scope, fallbackKey)
+    const staleChunks: unknown[] = []
+    for await (const chunk of beforeClear) staleChunks.push(chunk)
+    expect.soft(createLocalAgent).toHaveBeenCalledTimes(mirrored ? 1 : 0)
+    expect.soft(staleChunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: mirrored ? 'stop' : 'error' } })
+    const fallbackChunks: unknown[] = []
+    for await (const chunk of fallback) fallbackChunks.push(chunk)
+    expect(fallbackChunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(createLocalAgent).toHaveBeenCalledTimes(mirrored ? 2 : 1)
+    expect(createLocalAgent).toHaveBeenCalledWith(expect.objectContaining({ apiKey: fallbackKey }))
   })
 
   it.each([false, true])('直接保存未声明的 1m/high 时拒绝写入（Max：%s）', async maxOn => {
