@@ -20,6 +20,7 @@
 
 ## 四、发布
 
+- 选版本号、打包安装、推送版本或更新插件市场前，必须读取[版本发布与插件市场维护](docs/RELEASING.md)，重新核对公开版本和市场条目；本地版本号不能单独作为递增依据。
 - 包内容由 `package.json` 的 `files` 决定，`tests/package-files.spec.ts` 用 `pnpm pack --dry-run` 核对：只允许 `lib/` 产物、包清单、`cordis.patch.yml` 和随包文档，`@cursor/sdk` 不能被打进 `lib/`，随包文档的相对链接必须指向包内文件。
 - 安装验证只用 `pnpm pack` 打出的 tarball；目录链接安装不会拉取 SDK 的平台原生包。
 - 提交、推送、打标签、安装到 DSH 和发布都须有维护者明确授权。`npm login` 与 `npm publish` 由维护者在自己的终端执行。公开发布前先确认 Cursor 服务条款。

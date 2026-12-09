@@ -32,7 +32,7 @@ import { readHttpBody } from './read-body.ts'
 import type { CursorChatFailure } from './chat-error.ts'
 import type { CursorChatRuntime, CursorLocalAgent, CursorModelSelection, CursorPromptImage, CursorRunHandle, CursorStreamEvent, CursorUsage } from './chat-runtime.ts'
 import { hasUnsupportedLocalImage } from './chat-runtime.ts'
-import { continuationEchoesIssuedTurn, DEFAULT_IDLE_RELEASE_MS, fingerprintMessages, modelSelectionKey, planFollowUp, type ContextFingerprint, type FollowUp, type IssuedToolCall } from './session-pool.ts'
+import { continuationMismatchReason, continuationReferenceNote, DEFAULT_IDLE_RELEASE_MS, fingerprintMessages, modelSelectionKey, planFollowUp, type ContextFingerprint, type ContinuationMismatch, type FollowUp, type IssuedToolCall } from './session-pool.ts'
 import { continuationToolImages, continuationToolImagesByCall, continuationToolMessages, dataUrlImage, incrementalTranscript, latestUserImages, rebuildTranscript, userFollowsToolResult } from './transcript.ts'
 import type { TranscriptMessage } from './transcript.ts'
 
@@ -81,6 +81,13 @@ export interface CursorShim {
 
 export { remoteIsLoopback } from './loopback.ts'
 
+export type CursorRebuildReason = ContinuationMismatch
+  | 'model-changed'
+  | 'identity-changed'
+  | 'model-selection-changed'
+  | 'cursor-compacted'
+  | 'user-after-tool-result'
+
 export interface CursorShimOptions {
   /** 当前生效的 Cursor Key；客户端断开或卸载时取消，缺少 Key 时拒绝调用运行时。 */
   resolveApiKey: (signal: AbortSignal) => Promise<string | undefined>
@@ -115,6 +122,8 @@ export interface CursorShimOptions {
   onClientLeft?: () => void
   /** MCP 已经挂起一次工具调用。测试用它等待服务端收到请求。 */
   onCallAccepted?: () => void
+  /** 只报告拒绝工具续接的原因码；不传正文、凭据、调用编号或指纹。 */
+  onRebuild?: (reason: CursorRebuildReason) => void
 }
 
 interface ChatChunk {
@@ -439,25 +448,27 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     const fingerprint = fingerprintMessages(messages)
     const selectionKey = modelSelectionKey(selection)
     const owned = matched !== undefined && matched.sessionId === sessionId ? matched : undefined
-    const canSettle = owned !== undefined
-      && owned.modelId === modelId
-      && owned.apiKey === apiKey
-      && owned.selectionKey === selectionKey
-      && !owned.compacted
-      && !userFollowsToolResult(messages)
-      && continuationEchoesIssuedTurn(
-        owned.pendingFingerprint ?? owned.fingerprint,
-        fingerprint,
-        messages,
-        owned.turnText,
-        owned.issuedCalls,
-      )
+    const mismatch: CursorRebuildReason | undefined = owned === undefined ? undefined
+      : owned.modelId !== modelId ? 'model-changed'
+        : owned.apiKey !== apiKey ? 'identity-changed'
+          : owned.selectionKey !== selectionKey ? 'model-selection-changed'
+            : owned.compacted ? 'cursor-compacted'
+              : userFollowsToolResult(messages) ? 'user-after-tool-result'
+                : continuationMismatchReason(
+                  owned.pendingFingerprint ?? owned.fingerprint,
+                  fingerprint,
+                  messages,
+                  owned.turnText,
+                  owned.issuedCalls,
+                )
+    const canSettle = owned !== undefined && mismatch === undefined
     let sawAuth = false
     if (canSettle && owned !== undefined) {
+      const referenceNote = continuationReferenceNote(owned.pendingFingerprint ?? owned.fingerprint, fingerprint, messages, owned.turnText)
       owned.toolRun.replaceTools(requestedTools(body.tools))
       owned.pendingFingerprint = fingerprint
       owned.isIncrementalSend = false
-      settleMatching(owned, current, supportsImages ? continuationToolImagesByCall(messages) : undefined)
+      settleMatching(owned, current, supportsImages ? continuationToolImagesByCall(messages) : undefined, referenceNote)
       const outcome = await drive(res, owned, modelId, () => undefined, signal)
       if (outcome !== 'auth-retry') return
       const retry = await finishAuth(res, owned, true, () => undefined, signal)
@@ -514,11 +525,12 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       const pooled = claimParked(messages, fingerprint, modelId, apiKey, selection, sessionId)
       const incrementalText = incrementalTranscript(messages)
       if (pooled?.plan.kind === 'reuse' && (incrementalText !== '' || images.length > 0)) {
+        const referenceNote = continuationReferenceNote(pooled.session.fingerprint, fingerprint, messages, pooled.session.assistantText)
         const resumed = await resumeRun(
           res,
           pooled.session,
           modelId,
-          incrementalText,
+          referenceNote === '' ? incrementalText : `${referenceNote}\n\n${incrementalText}`,
           images,
           tools,
           fingerprint,
@@ -532,6 +544,14 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       }
     }
 
+    if (!canContinueChat(res, signal)) return
+    if (mismatch !== undefined) {
+      try {
+        options.onRebuild?.(mismatch)
+      } catch {
+        // 诊断回调失败不能阻止完整历史及当前工具结果继续发送。
+      }
+    }
     try {
       // 已经失败过一次时，这次完整发送就是那一次重建，不再往后重试。
       if (sawAuth) {
@@ -1420,13 +1440,18 @@ function settleMatching(
   session: LiveRun,
   results: readonly ToolResultInput[],
   imagesByCall?: ReturnType<typeof continuationToolImagesByCall>,
+  referenceNote = '',
 ): void {
+  let pendingNote = referenceNote
   for (const result of results) {
     const images = imagesByCall?.get(result.id)
-    const parts = images === undefined
-      ? result.parts
-      : [...result.parts, ...images.map(image => ({ type: 'image' as const, ...image }))]
-    session.toolRun.settle(result.id, { parts, isError: result.isError })
+    const parts: ToolContentPart[] = [
+      ...result.parts,
+      ...images?.map(image => ({ type: 'image' as const, ...image })) ?? [],
+    ]
+    // 元数据独立成段；不改工具正文、失败状态或图片，也不伪造工具消息的 ACP 标签。
+    if (pendingNote !== '') parts.push({ type: 'text', text: pendingNote })
+    if (session.toolRun.settle(result.id, { parts, isError: result.isError })) pendingNote = ''
   }
 }
 

@@ -11,7 +11,8 @@
  */
 
 import { createHash } from 'node:crypto'
-import { isContextSummary, isToolResultImageMessage, messageText, systemPromptText } from './transcript.ts'
+import { assistantEchoMatches, assistantReferenceNote } from './context-annotations.ts'
+import { isContextSummary, isToolResultImageMessage, systemPromptText } from './transcript.ts'
 import type { TranscriptMessage } from './transcript.ts'
 
 /** 连续这么多次增量发送之后，下一次强制整段重建。 */
@@ -116,6 +117,16 @@ function appendedMessages(
   return messages.filter(isFingerprinted).slice(base.messageHashes.length)
 }
 
+/** 只同步已校验续接部分里的助手编号，不重复同步整段历史。 */
+export function continuationReferenceNote(
+  base: ContextFingerprint | undefined,
+  next: ContextFingerprint,
+  messages: readonly TranscriptMessage[],
+  expectedAssistant: string,
+): string {
+  return assistantReferenceNote(appendedMessages(base, next, messages) ?? [], expectedAssistant)
+}
+
 function callsOf(message: TranscriptMessage): IssuedToolCall[] {
   if (!Array.isArray(message.tool_calls)) return []
   const calls: IssuedToolCall[] = []
@@ -138,20 +149,29 @@ function callsOf(message: TranscriptMessage): IssuedToolCall[] {
   return calls
 }
 
+/** 受控原因码，不携带正文、工具参数、调用编号或指纹。 */
+export type ContinuationMismatch =
+  | 'system-changed'
+  | 'history-changed'
+  | 'assistant-text-changed'
+  | 'tool-calls-changed'
+  | 'unexpected-messages'
+
 /**
  * 旧上下文后面只允许交回的助手正文、当时发出的工具调用，以及这些调用的结果。
- * 新插入的用户消息，或改过的助手正文和工具参数，都不能续接。
- * 正文比较仅将空正文与纯空白正文视为等价；涉及非空文字时仍逐字校验。
+ * 比较忽略已知 ACP 前置标注；非空正文的空白、真实内容和工具参数仍严格校验。
+ * 返回 undefined 表示可以续接，否则返回脱敏的拒绝原因。
  */
-export function continuationEchoesIssuedTurn(
+export function continuationMismatchReason(
   base: ContextFingerprint | undefined,
   next: ContextFingerprint,
   messages: readonly TranscriptMessage[],
   issuedText: string,
   issuedCalls: readonly IssuedToolCall[],
-): boolean {
+): ContinuationMismatch | undefined {
+  if (base !== undefined && base.systemHash !== next.systemHash) return 'system-changed'
   const suffix = appendedMessages(base, next, messages)
-  if (suffix === undefined) return false
+  if (suffix === undefined) return 'history-changed'
   let index = 0
   const assistants: TranscriptMessage[] = []
   while (index < suffix.length && suffix[index]?.role === 'assistant') {
@@ -160,27 +180,26 @@ export function continuationEchoesIssuedTurn(
     assistants.push(assistant)
     index += 1
   }
-  const text = assistants.map(message => messageText(message)).join('')
-  // 适配器会省略纯空白正文；有实际文字时仍逐字比较。
-  if (text !== issuedText && (text.trim() !== '' || issuedText.trim() !== '')) return false
+  // 适配器会省略纯空白正文；ACP 前置标注不属于 Cursor 刚发出的正文。
+  if (!assistantEchoMatches(assistants, issuedText, true)) return 'assistant-text-changed'
   const calls = assistants.flatMap(callsOf)
-  if (calls.length !== issuedCalls.length) return false
+  if (calls.length !== issuedCalls.length) return 'tool-calls-changed'
   for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
     const actual = calls[callIndex]
     const expected = issuedCalls[callIndex]
-    if (actual === undefined || expected === undefined) return false
+    if (actual === undefined || expected === undefined) return 'tool-calls-changed'
     if (actual.id !== expected.id || actual.name !== expected.name || actual.arguments !== expected.arguments) {
-      return false
+      return 'tool-calls-changed'
     }
   }
   for (let rest = index; rest < suffix.length; rest += 1) {
     const message = suffix[rest]
-    if (message === undefined) return false
+    if (message === undefined) return 'unexpected-messages'
     if (message.role === 'tool') continue
     if (message.role === 'user' && isToolResultImageMessage(message, suffix[rest - 1])) continue
-    return false
+    return 'unexpected-messages'
   }
-  return true
+  return undefined
 }
 
 /** 系统提示词单独哈希，其余消息按出现顺序逐条哈希。 */
@@ -205,7 +224,7 @@ function isSingleUserAppend(suffix: readonly TranscriptMessage[], expectedAssist
   let index = 0
   const first = suffix[0]
   if (first?.role === 'assistant') {
-    if (hasToolCalls(first) || messageText(first) !== expectedAssistant) return false
+    if (hasToolCalls(first) || !assistantEchoMatches([first], expectedAssistant)) return false
     index = 1
   } else if (expectedAssistant !== '') {
     return false

@@ -2751,13 +2751,112 @@ describe('工具回交', () => {
     expect(recorded.prompts[1]).toContain('NOTES_BODY')
   })
 
+  it('ACP 标注的助手正文仍在原运行交回工具结果', async () => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [] }
+    const reasons: string[] = []
+    const issuedText = '  read notes\n'
+    const annotation = `<${'acp'} tokens="12" type="text" time="2026-01-01 12:00:00">m00002</${'acp'}>\n`
+    const shim = await openShim(recorded, [
+      {
+        calls: [{ name: 'read', arguments: { path: 'notes.txt' } }],
+        textBeforeTools: issuedText,
+        echo: true,
+      },
+      { text: 'unexpected rebuild' },
+    ], { onRebuild: reason => { reasons.push(reason) } })
+    opened.push(shim)
+    const initial = {
+      stream: true,
+      model: 'default',
+      tools: [readTool],
+      messages: [{ role: 'user', content: 'read the notes' }],
+    }
+    const first = await chat(shim, initial, 'session-acp')
+    expect(textOf(frames(first.body))).toBe(issuedText)
+    const call = toolCall(frames(first.body).filter(isRecord))
+    const second = await chat(shim, {
+      ...initial,
+      messages: [
+        ...initial.messages,
+        { role: 'assistant', content: annotation + issuedText, tool_calls: [{ ...call, type: 'function' }] },
+        { role: 'tool', tool_call_id: call.id, content: 'NOTES_BODY' },
+      ],
+    }, 'session-acp')
+    expect(textOf(frames(second.body))).toBe('NOTES_BODY')
+    expect(recorded.created).toBe(1)
+    expect(recorded.prompts).toHaveLength(1)
+    expect(recorded.cancels).toBe(0)
+    expect(recorded.closed).toBe(0)
+    expect(recorded.lastResult?.isError).toBe(false)
+    expect(recorded.lastResult?.content?.[0]).toEqual({ type: 'text', text: 'NOTES_BODY' })
+    expect(recorded.lastResult?.content?.[1]?.text).toContain('Preceding assistant text block 1: m00002')
+    expect(recorded.lastResult?.content?.[1]?.text).toContain('acp_status')
+    expect(recorded.lastResult?.content?.[1]?.text).not.toContain(issuedText)
+    expect(reasons).toEqual([])
+  })
+
+  it('ACP 编号只附在一份并行结果中，保留工具图片和失败状态', async () => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], toolResults: [] }
+    const shim = await openShim(recorded, [{
+      textBeforeTools: 'read both',
+      calls: [
+        { name: 'read', arguments: { path: 'left.txt' } },
+        { name: 'read', arguments: { path: 'right.txt' } },
+      ],
+      text: 'handled both',
+    }], { supportsImages: true })
+    opened.push(shim)
+    const initial = {
+      stream: true,
+      model: 'default',
+      tools: [readTool],
+      messages: [{ role: 'user', content: 'read both files' }],
+    }
+    const first = await chat(shim, initial)
+    const calls = toolCalls(frames(first.body).filter(isRecord))
+    expect(calls).toHaveLength(2)
+    const annotation = `<${'acp'} tokens="12" type="text">m00002</${'acp'}>\n`
+    const response = await chat(shim, {
+      ...initial,
+      messages: [
+        ...initial.messages,
+        { role: 'assistant', content: [{ type: 'text', text: annotation + 'read both' }], tool_calls: calls.map(call => ({ ...call, type: 'function' })) },
+        ...calls.map((call, index) => ({
+          role: 'tool', tool_call_id: call.id, is_error: index === 1,
+          content: [
+            { type: 'text', text: index === 0 ? 'LEFT_BODY' : 'RIGHT_FAILED' },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${index === 0 ? 'aaaa' : 'bbbb'}` } },
+          ],
+        })),
+      ],
+    })
+    expect(textOf(frames(response.body))).toBe('handled both')
+    await waitUntil(() => recorded.toolResults?.length === 2)
+    expect(recorded.created).toBe(1)
+    expect(recorded.cancels).toBe(0)
+    const left = recorded.toolResults?.find(item => item.arguments.path === 'left.txt')?.result
+    const right = recorded.toolResults?.find(item => item.arguments.path === 'right.txt')?.result
+    expect(left?.isError).toBe(false)
+    expect(left?.content?.slice(0, 2)).toEqual([
+      { type: 'text', text: 'LEFT_BODY' }, { type: 'image', data: 'aaaa', mimeType: 'image/png' },
+    ])
+    expect(right).toEqual({ isError: true, content: [
+      { type: 'text', text: 'RIGHT_FAILED' }, { type: 'image', data: 'bbbb', mimeType: 'image/png' },
+    ] })
+    const notes = recorded.toolResults?.flatMap(item => item.result.content ?? [])
+      .filter(part => part.text?.includes('[DSH message references]'))
+    expect(notes).toHaveLength(1)
+    expect(notes?.[0]?.text).toContain('m00002')
+  })
+
   it.each([
-    { change: '正文和参数', issuedText: '', echoedText: 'EDITED_ASSISTANT', path: 'other.txt' },
-    { change: '仅正文', issuedText: '', echoedText: 'EDITED_ASSISTANT', path: 'notes.txt' },
-    { change: '仅参数', issuedText: '', echoedText: '', path: 'other.txt' },
-    { change: '删除非空正文两端空白', issuedText: '  read notes\n', echoedText: 'read notes', path: 'notes.txt' },
-    { change: '省略非空正文', issuedText: 'read notes', echoedText: '', path: 'notes.txt' },
-  ])('改了交回的$change时，整段重建且保留修改', async ({ issuedText, echoedText, path }) => {
+    { change: '正文和参数', issuedText: '', echoedText: 'EDITED_ASSISTANT', path: 'other.txt', reason: 'assistant-text-changed' },
+    { change: '仅正文', issuedText: '', echoedText: 'EDITED_ASSISTANT', path: 'notes.txt', reason: 'assistant-text-changed' },
+    { change: '仅参数', issuedText: '', echoedText: '', path: 'other.txt', reason: 'tool-calls-changed' },
+    { change: '删除非空正文两端空白', issuedText: '  read notes\n', echoedText: 'read notes', path: 'notes.txt', reason: 'assistant-text-changed' },
+    { change: '省略非空正文', issuedText: 'read notes', echoedText: '', path: 'notes.txt', reason: 'assistant-text-changed' },
+  ])('改了交回的$change时，整段重建且保留修改', async ({ issuedText, echoedText, path, reason }) => {
+    const reasons: string[] = []
     const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [] }
     const shim = await openShim(recorded, [
       {
@@ -2766,7 +2865,7 @@ describe('工具回交', () => {
         text: 'should-not-continue',
       },
       { text: 'rebuilt' },
-    ])
+    ], { onRebuild: value => { reasons.push(value) } })
     opened.push(shim)
     const first = await chat(shim, {
       stream: true,
@@ -2798,6 +2897,41 @@ describe('工具回交', () => {
     expect(recorded.prompts[1]).toContain(
       `[Assistant]\n${echoedText === '' ? '' : `${echoedText}\n`}read ${call.id}\n${JSON.stringify({ path })}`,
     )
+    expect(reasons).toEqual([reason])
+  })
+
+  it('重建原因上报抛错不影响重建和工具结果传递', async () => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [] }
+    const reasons: string[] = []
+    const shim = await openShim(recorded, [
+      { calls: [{ name: 'read', arguments: { path: 'notes.txt' } }], text: 'should-not-continue' },
+      { text: 'rebuilt' },
+    ], { onRebuild: reason => {
+      reasons.push(reason)
+      throw new Error('observer failed')
+    } })
+    opened.push(shim)
+    const initial = {
+      stream: true,
+      model: 'default',
+      tools: [readTool],
+      messages: [{ role: 'user', content: 'read the notes' }],
+    }
+    const first = await chat(shim, initial)
+    const call = toolCall(frames(first.body).filter(isRecord))
+    const second = await chat(shim, {
+      ...initial,
+      messages: [
+        ...initial.messages,
+        { role: 'assistant', content: 'EDITED_ASSISTANT', tool_calls: [{ ...call, type: 'function' }] },
+        { role: 'tool', tool_call_id: call.id, content: 'NOTES_BODY' },
+      ],
+    })
+    expect(textOf(frames(second.body))).toBe('rebuilt')
+    expect(recorded.created).toBe(2)
+    expect(recorded.prompts[1]).toContain('EDITED_ASSISTANT')
+    expect(recorded.prompts[1]).toContain('NOTES_BODY')
+    expect(reasons).toEqual(['assistant-text-changed'])
   })
 
   it('工具结果附带的图片消息仍续接原来的运行', async () => {
@@ -3048,12 +3182,14 @@ function openShim(
     modelSelection?: (modelId: string, request: { reasoningEffort?: string }) => { id: string, omittedParamIds?: readonly string[] }
     onCallAccepted?: () => void
     onClientLeft?: () => void
+    onRebuild?: (reason: string) => void
   },
 ): Promise<CursorShim> {
   const shim = createCursorShim({
     resolveApiKey: async () => options?.apiKey === undefined ? 'crsr_test_key' : options.apiKey(),
     runtime: plannedRuntime(recorded, steps),
     contextTokens: () => 200_000,
+    ...options?.onRebuild === undefined ? {} : { onRebuild: options.onRebuild },
     ...options?.onCallAccepted === undefined ? {} : { onCallAccepted: options.onCallAccepted },
     ...options?.onClientLeft === undefined ? {} : { onClientLeft: options.onClientLeft },
     ...options?.supportsImages === undefined ? {} : { supportsImages: () => options.supportsImages === true },

@@ -45,7 +45,7 @@ Cursor 调用这些工具时，调用先挂起，插件以 `finish_reason: tool_
 ### 从 Release 安装（推荐）
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.10/dsh-cursor-connect-1.1.10.tgz
+dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.11/dsh-cursor-connect-1.1.11.tgz
 ```
 
 安装完成后重启对应 profile 的 DSH 进程。预构建包已包含插件产物，Cursor SDK 及其平台原生包由包管理器安装。
@@ -178,6 +178,7 @@ pnpm exec dsh-cursor-connect logout-browser --profile <profile>
 - SDK 在工具回交前未上报用量时，该段响应不含用量。已开始的 SSE 出错时，错误结束帧只报告已收到且尚未报告的用量。分段计量有回环模拟和隔离宿主回归覆盖。真实 DSH 会话的累计计量显示尚未验收。
 - 已结束的响应无法补记迟到的推理明细。工具回交结束后迟到的缓存读取也无法补记到原响应。续答没有新增输入时，迟到的缓存读取不会计入续答。按时到达的推理明细由 DSH `0.2.2-rc.3` 和 pi-ai `1.3.0` 的本地用量事件测试覆盖。
 - 审批等待超时、MCP 断连或审批期间在历史开头插入消息，续答时都需要从当前对话重建（按上下文预算裁剪旧回合），多付一次历史 token。超时或断连的恢复编号默认保留 30 分钟，最多 64 个；记录仍在时，重复结果不会再次触发重建。本地回环测试确认断连重建只使用首份有效结果的图文和失败状态。等待旧运行取消时，如果交回结果的客户端断开，插件清理旧运行后不再为该请求重建。正常批准续答和审批期间点击停止已在 DSH `0.2.2-rc.5` 的实际 Web 界面用假 Cursor agent 验证。停止控件依赖宿主提供会话标题栏插槽、审批状态和取消权限。真实 Cursor SDK 的长等待续答尚未验证。
+- 已兼容 billion-context 的 `text-only` 前置 ACP 标注：助手回显仅新增已确认格式的标注时，可以续接并传递新助手编号；助手原文中的同形标签不会生成编号说明。历史指纹仍保留完整文本，标注属性、消息编号、实际正文、工具参数或历史摘要变化仍按原规则重建。回显时新插入且与该格式完全相同的字面文本，无法仅凭文本与标注区分，会按标注处理；其他格式不会宽松匹配。本地回环与模拟 SDK 已验证，真实 Cursor 与压缩插件的联合会话尚未验收。工具续接被拒绝而重建时，日志只记录受控原因码。
 - Cursor 自己压缩上下文之后，这个 agent 不再复用，下一轮从当前对话重建并按预算裁剪。
 - 每个 profile 只保存一个 Cursor 账号登录。到期时间由 SDK 返回，到期后需重新登录。账号权限和能否签发 Key 由 Cursor 管理；退出清除本地账号凭据，重写记录并保留当前所选认证方式，不会自动回退到 API Key。远端撤销通过 Cursor Dashboard 执行。
 - `@cursor/sdk` 还在 Beta，接口变化可能需要插件跟进。

@@ -181,6 +181,7 @@ export function apply(ctx: Context, config: Config): void {
     contextTokens: modelId => catalog.contextTokens(modelId),
     modelSelection: (modelId, request) => catalog.selectionFor(modelId, request.reasoningEffort),
     supportsImages: modelId => catalog.supportsImages(modelId),
+    onRebuild: reason => ctx.logger.info(`cursor continuation rebuild: ${reason}`),
   })
   // settingsScope 直接提交 volatile 配置，不经过本插件的保存路由。
   const settingsIdentityChanged = (): void => {

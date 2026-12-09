@@ -213,6 +213,96 @@ describe('会话复用', () => {
     expect(recorded.prompts[1]).not.toContain('RULES')
   })
 
+  it('助手原文字面标签不会生成消息编号说明', async () => {
+    const literal = `<${'acp'} tokens="12" type="text">m00042</${'acp'}>\nexample`
+    const recorded: Recorded = { prompts: [], sent: [], created: 0, closed: 0, cancels: 0 }
+    const shim = await openShim(recorded, [{ text: literal }, { text: 'next-reply' }])
+    opened.push(shim)
+    const initial = [{ role: 'user', content: 'show an annotation example' }]
+    await chat(shim, initial)
+    await chat(shim, [
+      ...initial,
+      { role: 'assistant', content: literal },
+      { role: 'user', content: 'continue' },
+    ])
+    expect(recorded.created).toBe(1)
+    expect(recorded.prompts[1]).toBe('[User]\ncontinue')
+  })
+
+  it('历史中的字面 ACP 标签属性被修改时必须重建', async () => {
+    const literal = (tokens: string): string => `<${'acp'} tokens="${tokens}" type="text">m00042</${'acp'}>\nexample`
+    const recorded: Recorded = { prompts: [], sent: [], created: 0, closed: 0, cancels: 0 }
+    const shim = await openShim(recorded, [{ text: 'first-reply' }, { text: 'next-reply' }])
+    opened.push(shim)
+    await chat(shim, [{ role: 'user', content: literal('12') }])
+    await chat(shim, [
+      { role: 'user', content: literal('13') },
+      { role: 'assistant', content: 'first-reply' },
+      { role: 'user', content: 'continue' },
+    ])
+    expect(recorded.created).toBe(2)
+    expect(recorded.prompts[1]).toContain(literal('13'))
+  })
+
+  it('ACP 标注随历史回传时复用 agent，增量提示保留消息编号', async () => {
+    const recorded: Recorded = { prompts: [], sent: [], created: 0, closed: 0, cancels: 0 }
+    const shim = await openShim(recorded, [{ text: 'first-reply' }, { text: 'second-reply' }, { text: 'third-reply' }])
+    opened.push(shim)
+    const annotate = (id: string, text: string, tokens = '12'): string =>
+      `<${'acp'} tokens="${tokens}" type="text" time="2026-01-01 12:00:00">${id}</${'acp'}>\n${text}`
+    const initial = [{ role: 'user', content: annotate('m00001', 'alpha') }]
+    const headers = { 'x-session-id': 'session-acp' }
+    await chat(shim, initial, {}, headers)
+    const history = [
+      ...initial,
+      { role: 'assistant', content: annotate('m00002', 'first-reply') },
+      { role: 'user', content: annotate('m00003', 'beta') },
+    ]
+    const second = await chat(shim, history, {}, headers)
+    expect(textOf(frames(second.body))).toBe('second-reply')
+    expect(recorded.created).toBe(1)
+    expect(recorded.prompts[1]).toContain(annotate('m00003', 'beta'))
+    expect(recorded.prompts[1]).toContain('Preceding assistant text block 1: m00002')
+    expect(recorded.prompts[1]).not.toContain('first-reply')
+    expect(recorded.prompts[1]).not.toContain('alpha')
+
+    const third = await chat(shim, [
+      { role: 'user', content: annotate('m00001', 'alpha') },
+      ...history.slice(1),
+      { role: 'assistant', content: annotate('m00004', 'second-reply') },
+      { role: 'user', content: annotate('m00005', 'gamma') },
+    ], {}, headers)
+    expect(textOf(frames(third.body))).toBe('third-reply')
+    expect(recorded.created).toBe(1)
+    expect(recorded.cancels).toBe(0)
+    expect(recorded.closed).toBe(0)
+    expect(recorded.prompts[2]).toContain(annotate('m00005', 'gamma'))
+    expect(recorded.prompts[2]).toContain('Preceding assistant text block 1: m00004')
+    expect(recorded.prompts[2]).not.toContain('Preceding assistant text block 1: m00002')
+  })
+
+  it.each([
+    { change: '消息重新编号', nextId: 'm00101', nextText: 'alpha' },
+    { change: '正文改写', nextId: 'm00001', nextText: 'alpha edited' },
+    { change: '历史压缩替换', nextId: 'm00001', nextText: 'Summary of earlier conversation: finished reading notes' },
+  ])('ACP 标注下$change仍重建并保留新内容', async ({ nextId, nextText }) => {
+    const recorded: Recorded = { prompts: [], sent: [], created: 0, closed: 0, cancels: 0 }
+    const shim = await openShim(recorded, [{ text: 'one' }, { text: 'rebuilt' }])
+    opened.push(shim)
+    const annotate = (id: string, text: string): string => `<${'acp'} tokens="12" type="text">${id}</${'acp'}>\n${text}`
+    const headers = { 'x-session-id': 'session-acp' }
+    await chat(shim, [{ role: 'user', content: annotate('m00001', 'alpha') }], {}, headers)
+    const next = await chat(shim, [
+      { role: 'user', content: annotate(nextId, nextText) },
+      { role: 'assistant', content: annotate('m00002', 'one') },
+      { role: 'user', content: annotate('m00003', 'beta') },
+    ], {}, headers)
+    expect(textOf(frames(next.body))).toBe('rebuilt')
+    expect(recorded.created).toBe(2)
+    expect(recorded.prompts[1]).toContain(annotate(nextId, nextText))
+    expect(recorded.prompts[1]).toContain(annotate('m00002', 'one'))
+  })
+
   it('系统提示词变了就重建，并把新的提示词写进完整对话', async () => {
     const recorded: Recorded = { prompts: [], sent: [], created: 0, closed: 0, cancels: 0 }
     const shim = await openShim(recorded, [{ text: 'one' }, { text: 'two' }])
