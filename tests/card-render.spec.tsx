@@ -1624,6 +1624,27 @@ describe('设置卡片', () => {
     expect(shell).not.toContain('overflow:hidden')
   })
 
+  it('旧宿主更新卡片样式不会覆盖其他插件的同名样式表', () => {
+    const other = document.createElement('style')
+    other.dataset.plugin = 'other'
+    other.dataset.pluginCss = 'card'
+    other.textContent = '.other {}'
+    document.head.prepend(other)
+    try {
+      const dispose = installPluginStyle('card', CURSOR_CARD_CSS)
+      const disposeCurrent = installPluginStyle('card', CURSOR_CARD_CSS)
+      const own = 'style[data-plugin="dsh-cursor-connect"][data-plugin-css="card"]'
+      dispose()
+      expect(document.querySelectorAll(own)).toHaveLength(1)
+      disposeCurrent()
+      expect(document.querySelector(own)).toBeNull()
+      expect(other.dataset.plugin).toBe('other')
+      expect(other.textContent).toBe('.other {}')
+    } finally {
+      other.remove()
+    }
+  })
+
   it('样式表带上 dsm 外壳，并标成这个包', () => {
     installPluginStyle('card', CURSOR_CARD_CSS)
     const tag = document.querySelector('style[data-plugin-css="card"]')

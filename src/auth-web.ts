@@ -9,14 +9,44 @@ import { CURSOR_AUTH_PATHS, CURSOR_LOGIN_HEADER, isCursorAuthMode, isCursorLogin
 export const CURSOR_AUTH_ROUTES: readonly string[] = Object.values(CURSOR_AUTH_PATHS)
 const BODY_LIMIT = 1024
 
+/** 保留 DSH 的来源检查和浏览器设备信息，排除能被其他认证提供方接受的凭据。 */
+function browserHeaders(req: IncomingMessage, cookie: string): IncomingMessage['headers'] {
+  const { host, origin } = req.headers
+  const headers: IncomingMessage['headers'] = { host, origin, cookie }
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (key === 'sec-fetch-site' || key === 'user-agent' || key.startsWith('sec-ch-ua')) headers[key] = value
+  }
+  return headers
+}
+
+/** 旧版只接受共享浏览器身份，新版由宿主用本次登录的 Cookie 验证独立身份。 */
 export function browserAdmission(connection: unknown, req: IncomingMessage): 401 | 403 | 503 | undefined {
   if (typeof connection !== 'object' || connection === null || !('browserPeer' in connection)
     || typeof connection.browserPeer !== 'object' || connection.browserPeer === null
     || !('admit' in connection) || typeof connection.admit !== 'function') return 503
-  const admission: unknown = connection.admit(req)
+  // 0.3 给每次登录创建独立的 owner，API 会话也可能是 owner。仅把浏览器 v1
+  // 和桌面 Cookie 交给宿主复核，避免 API v2 或其他凭据替无效的浏览器 Cookie 授权。
+  const cookie = req.headers.cookie?.split(';').map(part => part.trim()).filter(part =>
+    /^dsh-auth-[\w-]{43}=v1\./u.test(part) || part.startsWith('dsh-desktop-session='),
+  ).join('; ')
+  const admission: unknown = connection.admit(cookie ? {
+    headers: browserHeaders(req, cookie),
+    method: req.method, url: req.url, socket: req.socket,
+  } : req)
   if (typeof admission !== 'object' || admission === null) return 401
-  if ('peer' in admission && admission.peer === connection.browserPeer) return undefined
-  return 'rejection' in admission && admission.rejection === 401 ? 401 : 403
+  if ('rejection' in admission) {
+    if (admission.rejection === 401 || admission.rejection === 503) return admission.rejection
+    return 403
+  }
+  if (!('peer' in admission)) return 403
+  const peer = admission.peer
+  if (peer === connection.browserPeer) return undefined
+  if (!cookie || typeof peer !== 'object' || peer === null
+    || !('principal' in peer) || typeof peer.principal !== 'object' || peer.principal === null
+    || !('kind' in peer.principal) || peer.principal.kind !== 'owner'
+    || !('signal' in peer) || typeof peer.signal !== 'object' || peer.signal === null
+    || !('aborted' in peer.signal) || peer.signal.aborted !== false) return 403
+  return undefined
 }
 
 function send(res: ServerResponse, status: number, value: unknown): void {

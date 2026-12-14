@@ -22,10 +22,9 @@ const CLIENT_EXTERNALS = [
   'react-dom',
   'react-dom/client',
   '@deepseek-ai/cordis',
-  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-slots/client',
   '@deepseek-ai/dsh-client-locale/client',
   '@deepseek-ai/dsh-client-ui-settings/client',
-  '@deepseek-ai/dsh-client-ui-settings-plugins/client',
 ] as const
 
 export default [
@@ -39,17 +38,8 @@ export default [
     dts: true,
     clean: true,
     define: BUILD_DEFINE,
-    deps: {
-      neverBundle: [
-        '@cursor/sdk',
-        '@earendil-works/pi-ai',
-        '@deepseek-ai/schemastery',
-        '@deepseek-ai/cordis',
-        '@deepseek-ai/dsh-llm',
-        '@deepseek-ai/dsh-llm-pi-ai',
-        '@deepseek-ai/dsh-settings',
-      ],
-    },
+    // 附件等类型也由宿主提供，避免声明文件内联 DSH 服务和它们的传递依赖。
+    deps: { neverBundle: true, dts: { neverBundle: true } },
   },
   {
     entry: { client: 'src/client/index.tsx' },
@@ -62,8 +52,9 @@ export default [
     deps: { neverBundle: [...CLIENT_EXTERNALS] },
     outputOptions: {
       entryFileNames: 'client.js',
-      banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(PLUGIN_ID)}, factory: (require) => {`,
-      footer: 'return module.exports; } });',
+      // 0.3 在工厂执行后读取模块样式。每次加载独立持有元数据，旧宿主只消费工厂。
+      banner: `(() => { const clientMeta = {}; window.__ModuleLoader__.load({ id: ${JSON.stringify(PLUGIN_ID)}, factory: (require) => {`,
+      footer: 'clientMeta.stylesheets = module.exports.stylesheets; return module.exports; }, meta: () => clientMeta }); })();',
       intro: 'var module = { exports: {} }; var exports = module.exports;',
     },
   },

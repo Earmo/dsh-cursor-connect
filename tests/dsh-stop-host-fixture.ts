@@ -48,7 +48,9 @@ interface ApprovalHost extends Context {
   tools: { register(tool: HostTool): void }
   approval: { request(request: ApprovalRequest): Promise<string> }
   sessionProjections: {
-    snapshot(session: HostSession, keys: readonly ['tokenUsage']): { values: { tokenUsage?: unknown } }
+    snapshot(session: HostSession, keys: readonly ('tokenUsage' | 'contextPressure' | 'sessionStats')[]): {
+      values: { tokenUsage?: unknown, contextPressure?: unknown, sessionStats?: unknown }
+    }
   }
 }
 
@@ -60,17 +62,20 @@ interface ApprovalSession {
 
 interface HostMeter {
   tokenUsage(session: HostSession): unknown
+  contextPressure(session: HostSession): unknown
+  sessionStats(session: HostSession): unknown
   deriveTurnTokenUsage(events: readonly HostSessionEvent[]): unknown
 }
 
 /** 旧的宿主夹具目录可能只含审批测试需要的模块。 */
-export function hasDshTokenMeter(): boolean {
+export function hasDshMetrics(): boolean {
   const root = process.env.DSH_TEST_HOST_ROOT
   if (root === undefined) return false
   const resolve = createRequire(join(root, 'package.json')).resolve
   try {
     resolve('@deepseek-ai/dsh-token-meter')
     resolve('@deepseek-ai/dsh-token-meter/client')
+    resolve('@deepseek-ai/dsh-session-stats')
     return true
   } catch (error) {
     if (error instanceof Error && 'code' in error
@@ -103,7 +108,11 @@ export async function openDshStopHost(
   }>()
   let meter: HostMeter | undefined
   try {
-    for (const name of ['dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-agent', 'dsh-system-prompt', 'dsh-tools', 'dsh-user-approval']) {
+    // 0.3 把会话数据和会话服务分开。未安装持久化后端时只使用内存中的事件。
+    const session = await load<{ default?: Plugin }>('dsh-session')
+    const splitSession = session.default === undefined
+    const services = splitSession ? ['dsh-session-data-persisted', 'dsh-session-store'] : ['dsh-session']
+    for (const name of ['dsh-llm', ...services, 'dsh-session-projection', 'dsh-agent', 'dsh-system-prompt', 'dsh-tools', 'dsh-user-approval']) {
       await ctx.plugin((await load<{ default: Plugin }>(name)).default)
     }
     if (options.tokenMeter === true) {
@@ -113,13 +122,16 @@ export async function openDshStopHost(
         throw new TypeError('DSH token meter exports are unavailable')
       }
       await ctx.plugin(tokenMeter)
+      await ctx.plugin(await load<Plugin>('dsh-session-stats'))
       meter = {
         tokenUsage: session => ctx.sessionProjections.snapshot(session, ['tokenUsage']).values.tokenUsage,
+        contextPressure: session => ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure,
+        sessionStats: session => ctx.sessionProjections.snapshot(session, ['sessionStats']).values.sessionStats,
         deriveTurnTokenUsage: events => deriveTurnTokenUsage(events),
       }
     }
-    await ctx.plugin(await load<Plugin>('dsh-tool-executor-native'))
-    await ctx.plugin((await load<{ default: Plugin }>('dsh-agent-loop')).default, { agents: [] })
+    await ctx.plugin(await load<Plugin>(splitSession ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'))
+    await ctx.plugin((await load<{ default: Plugin }>('dsh-agent-loop')).default, splitSession ? {} : { agents: [] })
     ctx.llm.registerAdapter(['cursor'], adapter)
     const onApproval = ctx.on as (event: 'approval/request', answer: (request: ApprovalRequest) => Promise<ApprovalAnswer>) => void
     onApproval.call(ctx, 'approval/request', async (request) => {

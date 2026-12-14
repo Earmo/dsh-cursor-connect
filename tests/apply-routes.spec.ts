@@ -16,21 +16,22 @@ vi.mock('../src/sdk-runtime.ts', async () => {
     })),
   }
 })
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { createMessage } from '@deepseek-ai/dsh-llm'
+import { createMessage, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { PreparedAdapterCall } from '@deepseek-ai/dsh-llm'
 import { redactSecrets } from '@deepseek-ai/dsh-settings'
 import type z from '@deepseek-ai/schemastery'
 import type { CursorChatRuntime } from '../src/chat-runtime.ts'
 import { clearCursorVault, cursorVaultPath, readCursorVault, writeCursorVault } from '../src/credentials.ts'
 import { writeCursorApiKey } from '../src/client/settings-write.ts'
-import { apply, attachmentStoreFrom, Config } from '../src/index.ts'
+import { apply, attachmentStoreFrom, Config, inject, name } from '../src/index.ts'
+import { cursorCredentialWritesOf } from '../src/credential-writes.ts'
 import { createCursorSdkRuntime } from '../src/sdk-runtime.ts'
 import {
-  CURSOR_AUTH_PATHS, CURSOR_LOGIN_HEADER, CURSOR_MODELS_REFRESH_PATH, CURSOR_MODELS_SAVE_PATH,
-  CURSOR_PROBE_PATH, CURSOR_SAVE_PATH, CURSOR_STATUS_PATH, isCursorLoginFlowDto,
+  CURSOR_AUTH_PATHS, CURSOR_LOGIN_HEADER, CURSOR_MODELS_PATH, CURSOR_MODELS_REFRESH_PATH, CURSOR_MODELS_SAVE_PATH,
+  CURSOR_PROBE_PATH, CURSOR_SAVE_PATH, CURSOR_SAVED_KEY_PATH, CURSOR_STATUS_PATH, isCursorLoginFlowDto,
   CURSOR_DELEGATION_PREFS_PATH, CURSOR_DELEGATION_PROGRESS_PATH,
   type CursorModelDraft,
 } from '../src/status-paths.ts'
@@ -313,14 +314,13 @@ describe('插件挂上凭据路由', () => {
     await vi.waitFor(() => { expect(wiredAdapter).toBeDefined() })
     const wired = wiredAdapter
     if (wired === undefined) throw new Error('adapter was not registered')
+    // 仅重试等待目录就绪。首次加载 pi-ai 并发送请求可能超过 waitFor 的默认时限。
     await vi.waitFor(async () => {
-      await drain(wired.stream({
-        provider: 'cursor',
-        model: 'default',
-        messages,
-      }))
-      expect(read).toBe(true)
+      const prepared = await wired.prepareCall('cursor', 'default')
+      expect(prepared.model.inputModalities).toContain('image')
     })
+    await drain(wired.stream({ provider: 'cursor', model: 'default', messages }))
+    expect(read).toBe(true)
   })
 
   it('保留的旧委派配置全部隐藏，通用设置也不展示目录字段', () => {
@@ -357,6 +357,176 @@ describe('插件挂上凭据路由', () => {
     await Promise.all(unloaders.splice(0).map(unload => Promise.resolve(unload())))
     if (previousKey === undefined) delete process.env.CURSOR_API_KEY
     else process.env.CURSOR_API_KEY = previousKey
+  })
+
+  it('Cordis 4.2 重载只保留根写入队列，旧路由和模型登记均已释放', async () => {
+    const ctx = new Context()
+    const routes = new Set<string>()
+    ctx.provide('settings', { describe: () => [] })
+    ctx.provide('webServer', {
+      register(route: { path: string }) {
+        routes.add(route.path)
+        return () => { routes.delete(route.path) }
+      },
+    })
+    try {
+      await ctx.plugin(LlmRuntime)
+      const queue = cursorCredentialWritesOf(ctx)
+      for (let cycle = 0; cycle < 2; cycle++) {
+        const fiber = await ctx.plugin({ name, inject, Config, apply }, {})
+        expect(cursorCredentialWritesOf(fiber.ctx)).toBe(queue)
+        await vi.waitFor(() => expect(ctx.llm.listProviders()).toEqual([{ id: 'cursor', name: 'Cursor' }]))
+        expect(ctx.llm.listConfigurableProviders()).toMatchObject([{ provider: 'cursor', settingsNs: name }])
+        expect(routes.has(CURSOR_STATUS_PATH)).toBe(true)
+        const request = { provider: 'cursor', apiKey: KEY }
+        await expect(ctx.llm.discoverModels(name, request)).resolves.toMatchObject([{ id: 'default' }])
+        await fiber.dispose()
+        expect(ctx.llm.listProviders()).toEqual([])
+        expect(ctx.llm.listConfigurableProviders()).toEqual([])
+        await expect(ctx.llm.discoverModels(name, request)).rejects.toMatchObject({ code: 'NO_DISCOVERY' })
+        expect(routes.size).toBe(0)
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('DSH 0.3 只允许宿主认证的本机浏览器和桌面会话访问账号与保存的 Key', async () => {
+    const profile = mkdtempSync(join(tmpdir(), 'cursor-profile-'))
+    onTestFinished(() => rmSync(profile, { recursive: true, force: true }))
+    const routes = new Map<string, Handler>()
+    const name = `dsh-auth-${'a'.repeat(43)}`
+    const browser = `${name}=v1.example.signature`
+    const desktop = `dsh-desktop-session=${'d'.repeat(43)}`
+    const api = `${name}=v2.example.signature`
+    const peer = (kind: string, aborted = false) => ({ principal: { kind }, signal: { aborted } })
+    const connection = {
+      browserPeer: peer('owner'),
+      admit(req: IncomingMessage) {
+        const cookie = req.headers.cookie
+        if (cookie === browser || cookie === desktop || cookie?.includes(api)
+          || req.headers.authorization !== undefined || req.headers['x-other-token'] !== undefined) {
+          return { peer: peer('owner') }
+        }
+        if (cookie === `${name}=v1.busy.signature`) return { rejection: 503 }
+        if (cookie === `${name}=v1.guest.signature`) return { peer: peer('guest') }
+        if (cookie === `${name}=v1.expired.signature`) return { peer: peer('owner', true) }
+        return { rejection: 401 }
+      },
+    }
+    apply(useHost({
+      settings: { describe: () => [], mutate: async () => {} },
+      logger: { info() {} },
+      get(name) {
+        if (name === 'profileContext') return { dir: profile }
+        if (name === 'connection') return connection
+      },
+      inject(deps, callback) {
+        if (deps.includes('webServer')) callback({
+          webServer: { register(route: { path: string, handler: Handler }) { routes.set(route.path, route.handler) } },
+        })
+      },
+    }), pluginConfig(live(KEY)))
+    const port = await listenSaveRoute((req, res) => {
+      const handler = routes.get(req.url ?? '')
+      if (handler === undefined) res.writeHead(404).end()
+      else void handler(req, res)
+    })
+    for (const path of [CURSOR_AUTH_PATHS.status, CURSOR_SAVED_KEY_PATH]) {
+      const read = (cookie: string) => sendLoopback(port, { path, method: 'GET', headers: { cookie } })
+      for (const cookie of [browser, desktop]) {
+        const response = await read(cookie)
+        expect(response.status).toBe(200)
+        expect(response.body.includes(KEY)).toBe(path === CURSOR_SAVED_KEY_PATH)
+      }
+      expect((await read(`${name}=v1.busy.signature`)).status).toBe(503)
+      const invalid = `${name}=v1.invalid.signature`
+      const mixed = await sendLoopback(port, {
+        path, method: 'GET', headers: { cookie: invalid, authorization: 'Bearer example', 'x-other-token': 'example' },
+      })
+      expect(mixed.status).toBe(401)
+      expect(mixed.body).not.toContain(KEY)
+      for (const cookie of [api, `${name}=v1.guest.signature`, `${name}=v1.expired.signature`, invalid, `${invalid}; ${api}`]) {
+        const response = await read(cookie)
+        expect([401, 403]).toContain(response.status)
+        expect(response.body).not.toContain(KEY)
+      }
+    }
+  })
+
+  it('Cordis 4.2 下经子服务 connection.authentication 认证的桌面和浏览器会话可通过全部受保护路由', async () => {
+    const profile = mkdtempSync(join(tmpdir(), 'cursor-cordis-auth-'))
+    onTestFinished(() => rmSync(profile, { recursive: true, force: true }))
+    const routes = new Map<string, Handler>()
+    const cookieName = `dsh-auth-${'b'.repeat(43)}`
+    const browser = `${cookieName}=v1.example.signature`
+    const desktop = `dsh-desktop-session=${'e'.repeat(43)}`
+    const api = `${cookieName}=v2.example.signature`
+    const ownerPeer = () => ({ principal: { kind: 'owner' }, signal: new AbortController().signal })
+
+    class FakeAuthentication extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'connection.authentication')
+      }
+      authenticate(req: IncomingMessage) {
+        const cookie = req.headers.cookie
+        if (cookie === browser || cookie === desktop || cookie?.includes(api)) return { peer: ownerPeer() }
+        return { rejection: 401 }
+      }
+    }
+    class FakeHostConnection extends Service {
+      readonly browserPeer = ownerPeer()
+      readonly authentication: FakeAuthentication
+      constructor(ctx: Context) {
+        super(ctx, 'connection')
+        this.authentication = (ctx as unknown as Record<string, FakeAuthentication>)['connection.authentication']!
+      }
+      admit(req: IncomingMessage) {
+        // 与 DSH 0.3 HostConnectionService.admit 相同：通过 this.authentication 读取子服务。
+        return this.authentication.authenticate(req)
+      }
+    }
+
+    const ctx = new Context()
+    ctx.provide('settings', { describe: () => [{ ns: name, value: {}, revision: 1 }], mutate: async () => {} })
+    ctx.provide('profileContext', { dir: profile })
+    ctx.provide('webServer', {
+      register(route: { path: string, handler: Handler }) {
+        routes.set(route.path, route.handler)
+        return () => { routes.delete(route.path) }
+      },
+    })
+    try {
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin((hostCtx: Context) => {
+        new FakeAuthentication(hostCtx)
+        hostCtx.inject(['connection.authentication'], (scoped) => {
+          new FakeHostConnection(scoped)
+        })
+      })
+      const fiber = await ctx.plugin({ name, inject, Config, apply }, { apiKey: KEY })
+      const port = await listenSaveRoute((req, res) => {
+        const handler = routes.get(req.url ?? '')
+        if (handler === undefined) res.writeHead(404).end()
+        else void handler(req, res)
+      })
+      for (const cookie of [desktop, browser]) {
+        expect((await sendLoopback(port, { path: CURSOR_AUTH_PATHS.status, method: 'GET', headers: { cookie } })).status).toBe(200)
+        expect((await sendLoopback(port, { path: CURSOR_MODELS_PATH, method: 'GET', headers: { cookie } })).status).toBe(200)
+        expect((await sendLoopback(port, { path: CURSOR_PROBE_PATH, method: 'POST', headers: { cookie } })).status).toBe(200)
+        const saved = await sendLoopback(port, { path: CURSOR_SAVED_KEY_PATH, method: 'GET', headers: { cookie } })
+        expect(saved.status).toBe(200)
+        expect(saved.body).toContain(KEY)
+      }
+      const apiRejected = await sendLoopback(port, { path: CURSOR_AUTH_PATHS.status, method: 'GET', headers: { cookie: api } })
+      expect(apiRejected.status).toBe(403)
+      const apiKeyRejected = await sendLoopback(port, { path: CURSOR_SAVED_KEY_PATH, method: 'GET', headers: { cookie: api } })
+      expect(apiKeyRejected.status).toBe(403)
+      expect(apiKeyRejected.body).not.toContain(KEY)
+      await fiber.dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 
   it('设置页账号登录只向发起者返回授权链接，目录和真实回环对话使用同一账号', async () => {
@@ -867,7 +1037,10 @@ describe('插件挂上凭据路由', () => {
       expectVaultAfterRead('Provider 对话')
       if (apiKey === undefined) {
         expect.soft(chunks, '未配置时的对话').toContainEqual(expect.objectContaining({
-          type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: expect.stringContaining('api key is not configured') } },
+          type: 'finish',
+          reason: { kind: 'error', failure: expect.objectContaining({
+            code: 'AUTH', status: 401, message: expect.stringContaining('api key is not configured'),
+          }) },
         }))
         expect(listModels).not.toHaveBeenCalled()
         expect(listCatalog).not.toHaveBeenCalled()

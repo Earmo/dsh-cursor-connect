@@ -26,7 +26,7 @@ const FIRST = 'cursor-session'
 const SECOND = 'other-session'
 const PENDING = { running: true, pendingInteraction: { kind: 'approval', key: 'approval-1' } }
 
-function approvalAction(cancel: () => Promise<{ ok: boolean }>, otherCancel = vi.fn()) {
+function approvalAction(cancel: () => Promise<{ ok: boolean } | void>, otherCancel = vi.fn()) {
   let action: RegisteredAction | undefined
   const scope = vi.fn((sessionId: string) => ({
     get: () => ({ cancel: sessionId === FIRST ? cancel : otherCancel }),
@@ -122,6 +122,24 @@ describe('Cursor 工具审批期间停止', () => {
     renderAction(root, action, status, provider, allowed)
     expect(container.querySelector('button')).toBeNull()
     expect(cancel).not.toHaveBeenCalled()
+  })
+
+  it('DSH 0.3 取消成功返回 void，审批消失前保持禁用', async () => {
+    const { action } = approvalAction(async () => {})
+    renderAction(root, action)
+    const button = container.querySelector('button')
+    await act(async () => { button?.click() })
+    expect(button?.disabled).toBe(true)
+    expect(container.querySelector('[role="status"]')).toBeNull()
+  })
+
+  it('DSH 0.3 取消抛错后允许重试', async () => {
+    const { action } = approvalAction(async () => { throw new Error('cancel failed') })
+    renderAction(root, action)
+    const button = container.querySelector('button')
+    await act(async () => { button?.click() })
+    expect(button?.disabled).toBe(false)
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('approval.stop-failed')
   })
 
   it('取消被拒绝后允许再次点击', async () => {

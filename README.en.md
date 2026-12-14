@@ -38,14 +38,14 @@ Unloading the plugin closes chat connections that are still waiting for credenti
 
 ### Requirements
 
-- DSH `>=0.1.7-rc.1 <0.3.0-0 || >=0.2.2-rc.3 <0.2.3-0`. Development and local regression tests use `0.2.2-rc.3`; prereleases starting at `0.2.2-rc.3` on the same version tuple are explicitly accepted.
-- Node.js: `^22.19.0 || >=24`
+- Development and local regression tests use DSH `0.3.0-rc.1`. The plugin also supports `0.2.2-rc.3` and `0.2.2-rc.5`. See `engines.dsh` in `package.json` for the full range.
+- The plugin and standalone CLI require Node.js `^22.19.0 || >=24`. DSH `0.3.0-rc.1` itself requires `^24.22.3 || >=26.13.1`. The desktop app includes Node.js.
 - pnpm: `10.33.2`
 
 ### Install from a Release (recommended)
 
 ```sh
-dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.1.11/dsh-cursor-connect-1.1.11.tgz
+dsh plugin --profile <profile> add https://github.com/Earmo/dsh-cursor-connect/releases/download/v1.2.0/dsh-cursor-connect-1.2.0.tgz
 ```
 
 Restart the DSH process for that profile afterwards. The prebuilt package includes the plugin artifacts; the package manager installs the Cursor SDK and its native platform package.
@@ -72,7 +72,7 @@ Install the packed `.tgz`; do not hand the source directory to `dsh plugin add`.
 
 ### Cursor account
 
-In Cursor settings in DSH, select **Cursor account**, then click **Sign in with Cursor** and complete the authorization in your browser. The Cursor SDK issues a credential for the current profile. Once the model catalog is ready, select the models you want to use in DSH. Account sign-in requires a local DSH host with browser authentication and a profile service.
+In Cursor settings in DSH, select **Cursor account**, then click **Sign in with Cursor** and complete the authorization in your browser. The Cursor SDK issues a credential for the current profile. Once the model catalog is ready, select the models you want to use in DSH. Account sign-in requires the local DSH profile service and an authenticated browser or desktop session. A DSH API session alone cannot sign in or reveal a saved key.
 
 Successful sign-in selects account mode. Existing API keys and environment variables are retained. Select **API Key** to switch back. Signing out or letting a credential expire leaves account mode selected without automatically falling back to an API key, so you can sign in again.
 
@@ -167,6 +167,7 @@ See the [privacy notes](docs/PRIVACY.md) for the full picture.
 
 ## Known limitations
 
+- The approval panel in DSH `0.3.0-rc.1` still replaces the input bar, so the plugin keeps the stop button in the session header. Tests with this release's host modules and a simulated Cursor agent cover approval, cancellation, continuation and usage. The settings card and model labels passed React `19.3.1` component tests, and installation and the settings card were checked in the DSH `0.3.0-rc.1` desktop app. The Web interface and live approval interaction in this release still require separate verification.
 - The Cursor capsule is supplied through the model catalog's `badge` field. A label renderer selected from another plugin must read that field or delegate to Cursor's renderer; otherwise it may show only the name. The plugin retains its existing slot priority, and label compatibility for other providers requires separate acceptance checks.
 - When the plugin recognizes an explicit content rejection from a model provider, it shows a mapped, fixed message as a non-retryable request error. The upstream input includes DSH system instructions, skills, history and tool context, so the last user message alone does not identify the trigger. The plugin does not bypass provider content restrictions.
 - A model appearing in the catalog does not guarantee availability in your region. When the SDK explicitly reports this restriction, the DSH failure message shows the original sentence `This model provider is not supported in your region.` without an HTTP/JSON wrapper. The protocol still uses HTTP 400 before streaming, or 400 in the SSE finish reason after streaming starts, so DSH does not retry it as a server failure. Full SDK exceptions are not forwarded, and the plugin cannot remove Cursor's model-access restrictions.
@@ -175,8 +176,8 @@ See the [privacy notes](docs/PRIVACY.md) for the full picture.
 - Delegation is disabled. Real use still reports that Cursor model rounds cannot be confirmed; earlier CLI stub tests did not establish that real delegation works. This version removes all entry points, and previously enabled settings cannot restore the feature.
 - The image check table has no measured samples yet, so image input starts off for every model. The plugin accepts parsable inline images and rejects HTTP(S) image URLs; earlier user images are not resent on rebuilds. Tool image handoff passes local loopback tests through the actual adapter, including same-run continuation when the assistant text is absent or whitespace-only; recognition by real models has not been verified.
 - Cursor's built-in system prompt cannot be removed; every new or rebuilt agent includes that input.
-- If the SDK has not reported usage before a tool handoff, that response has no usage field. If an active SSE stream fails, its final error frame includes only usage already received and not yet reported. Local loopback and isolated host tests cover segmented accounting. The cumulative meter in a live DSH session remains unverified.
-- Late reasoning details cannot update a completed response. Cache-read details that arrive after a tool handoff cannot update the original response either. When the continuation has no new input, it cannot account for those late cache reads. Local usage-event tests with DSH `0.2.2-rc.3` and pi-ai `1.3.0` cover reasoning details that arrive on time.
+- When the SDK reports no usage, the plugin does not write zero counts to DSH. While waiting for tools, the status bar retains its existing speed statistics and context sample. If no sample has ever been reported, those readings remain hidden until usage arrives. If an active SSE stream fails, its final error frame includes only usage already received and not yet reported. This was verified with a simulated SDK and an isolated run of the installed DSH host; existing session records are unchanged.
+- Late reasoning details cannot update a completed response. Cache-read details that arrive after a tool handoff cannot update the original response either. When the continuation has no new input, it cannot account for those late cache reads. Local usage-event tests cover reasoning details that arrive on time with DSH `0.2.2-rc.3` and pi-ai `1.3.0`, and with DSH `0.3.0-rc.1` and pi-ai `1.9.0`.
 - If an approval times out, the MCP connection drops, or a message is prepended during approval, continuing requires rebuilding from the current conversation (trimming older turns to fit the context budget) and resending the history. By default, the plugin retains up to 64 recovery IDs for timeouts and disconnects for 30 minutes; duplicates do not trigger another rebuild while their IDs are retained. Local loopback tests verify that disconnect recovery uses only the first valid result's text, images, and failure status. If the client returning the result disconnects while the plugin is waiting for the old run to cancel, the plugin cleans up the old run and skips rebuilding for that request. Normal approval and continuation, and clicking Stop generating during approval, were verified in the live DSH `0.2.2-rc.5` Web UI with a stub Cursor agent. The stop control depends on the host providing the session header slot, approval state, and cancellation permission. Continuation after long waits with the real Cursor SDK remains unverified.
 - The known `text-only` ACP prefixes from billion-context are supported: when the assistant echo only adds a recognized annotation, the run can continue and receive the new assistant IDs. Literal lookalike tags in the original assistant text do not produce reference notes. History fingerprints retain the full text: changes to annotation attributes, message IDs, actual text, tool arguments, or history summaries still follow the rebuild rules. Newly inserted literal text with exactly the same prefix format cannot be distinguished from an annotation by text alone and is treated as an annotation; unknown formats are not matched permissively. Local loopback tests with a simulated SDK cover this behavior; a live Cursor session with the compression plugin remains unverified. Rebuilds caused by rejected tool continuations log only a controlled reason code.
 - After Cursor compacts its own context, that agent is no longer reused and the next turn rebuilds from the current conversation with budget trimming.

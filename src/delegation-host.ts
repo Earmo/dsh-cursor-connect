@@ -2,6 +2,7 @@
  * 委派的宿主设置和可选服务。宿主缺少工具或命令服务时，provider 照常加载。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { hostRoot } from './cordis-root.ts'
 import { createCursorDelegationProcessState } from './delegation.ts'
 import type { CursorDelegation, CursorDelegationProcessState, CursorDelegationSettings } from './delegation.ts'
 import { isCursorDelegationPermission } from './status-paths.ts'
@@ -17,7 +18,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** 用宿主根上下文持有状态，插件 fiber 卸载和源码热重载均不会丢弃它。 */
 export function delegationProcessStateOf(ctx: Context): CursorDelegationProcessState | undefined {
-  const root = ctx.root
+  const root = hostRoot(ctx)
   if (root === undefined || typeof root.get !== 'function' || typeof root.provide !== 'function') return undefined
   const existing = root.get(PROCESS_STATE_SERVICE)
   if (existing !== undefined) return existing

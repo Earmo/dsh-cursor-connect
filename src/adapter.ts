@@ -45,6 +45,9 @@ const IMAGE_BUDGETS = {
   maxRequestImages: 50,
   imageOffloadCountQuantum: 10,
   requestImagePixelBudget: 2048 * 2048,
+  // 0.3 按 20 份均分 Base64 请求预算，再应用单图原始字节上限。0.2 只读旧字段。
+  requestImageBudgetCount: 20,
+  maxImageBytes: 1024 * 1024,
   requestImageMaxBytes: 1024 * 1024,
 } as const
 
@@ -211,11 +214,15 @@ class CursorPiAiAdapter extends PiAiAdapter {
     const info = prepared.model
     const reasoning = info.reasoning
     const defaultEffort = reasoning?.efforts.find(effort => effort.id === defaultLevel)?.id
+    // DSH 0.3 会从 pi-ai 推断默认 off 并写进调用配置。自定义档位无法映射时，
+    // 保留可手选的档位，省略默认值，交给已捕获的 Cursor 参数解析器决定。
+    const resolved = reasoning === undefined ? info : {
+      ...info,
+      reasoning: { efforts: reasoning.efforts, ...defaultEffort === undefined ? {} : { defaultEffort } },
+    }
     return {
       ...prepared,
-      model: reasoning === undefined || defaultEffort === undefined
-        ? info
-        : { ...info, reasoning: { ...reasoning, defaultEffort } },
+      model: resolved,
       stream: options => {
         const request = withDefaultThinking(options, defaultEffort)
         return this.streamWithRequest(prepared.stream(deduplicateToolResultBatches(request)), request, models, snapshot)
@@ -257,12 +264,15 @@ class CursorPiAiAdapter extends PiAiAdapter {
             continue
           }
         }
-        const reasoningTokens = capture.reasoningTokens
-        if (chunk.type === 'usage' && reasoningTokens !== undefined) {
-          yield { ...chunk, usage: { ...chunk.usage, reasoningTokens } }
-        } else {
-          yield chunk
+        if (chunk.type === 'usage') {
+          // pi-ai 在没有用量的结束帧上也会产生零值；只接受本次回环实际发送的样本。
+          const usage = capture.usage
+          if (usage === undefined) continue
+          const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens
+          yield reasoningTokens === undefined ? chunk : { ...chunk, usage: { ...chunk.usage, reasoningTokens } }
+          continue
         }
+        yield chunk
       }
     } finally {
       capture.dispose()

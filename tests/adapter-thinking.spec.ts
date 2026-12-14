@@ -298,7 +298,7 @@ describe('Cursor 默认思考档位', () => {
     }
   })
 
-  it('无法映射的默认档位保留 Default，发送时不被自动 off 覆盖', async () => {
+  it.each([true, false])('无法映射的默认档位保留 Default，发送时不被自动 off 覆盖，直接调用 %s', async direct => {
     const custom: CursorListedModel = {
       id: 'default',
       parameters: [{ id: 'effort', values: [{ value: 'off' }, { value: 'low' }, { value: 'adaptive' }] }],
@@ -306,9 +306,21 @@ describe('Cursor 默认思考档位', () => {
     }
     const { adapter, selections, requested } = await setup([custom])
     expect((await adapter.resolveModel('cursor', 'default')).reasoning?.defaultEffort).toBeUndefined()
-    const chunks = []
-    for await (const chunk of adapter.stream({ provider: 'cursor', model: 'default', messages: messages() })) chunks.push(chunk)
-    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    const llm = new LlmRuntime(new Context())
+    const dispose = llm.registerAdapter(['cursor'], adapter)
+    try {
+      const route = { provider: 'cursor', model: 'default' }
+      const prepared = direct ? undefined : await llm.prepareCall(route)
+      expect(prepared?.config.reasoningEffort).toBeUndefined()
+      const stream = prepared === undefined
+        ? adapter.stream({ ...route, messages: messages() })
+        : prepared.stream({ ...prepared.config, messages: messages() })
+      const chunks = []
+      for await (const chunk of stream) chunks.push(chunk)
+      expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    } finally {
+      dispose()
+    }
     expect(requested).toEqual([undefined])
     expect(selections[0]?.params).toEqual([{ id: 'effort', value: 'adaptive' }])
   })

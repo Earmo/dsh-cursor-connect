@@ -74,7 +74,7 @@ export const CURSOR_CARD_CSS = `
 .dsm-cursor-key-input-shell{display:flex;align-items:center;min-inline-size:0;min-block-size:30px;border:1px solid var(--dsw-alias-border-l4,#555);border-radius:6px;background:var(--dsw-alias-bg-layer-3,#202126)}
 .dsm-cursor-key-input-shell:focus-within{outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:1px}
 .dsm-cursor-key-input-shell>input,.dsm-cursor-key-input-shell>.dsm-cursor-field input{border:0;outline:0;box-shadow:none;min-inline-size:0;flex:1;background:transparent}
-.dsm-cursor-key-input-shell>.dsm-cursor-saved-key{display:block;flex:1;min-inline-size:0;padding:5px 8px;color:var(--dsw-alias-label-primary,#e6e6e6);font-family:var(--dsw-font-family-mono,monospace);font-size:11px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;user-select:text}
+.dsm-cursor-key-input-shell>.dsm-cursor-saved-key{display:block;flex:1;min-inline-size:0;padding:5px 8px;color:var(--dsw-alias-label-primary,#e6e6e6);font-family:var(--ds-font-family-code,var(--dsw-font-family-mono,monospace));font-size:11px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;user-select:text}
 .dsm-cursor-key-icons{display:flex;align-items:center;flex:none;padding-inline-end:4px;gap:1px}
 .dsm-cursor-key-icons button{display:inline-flex;align-items:center;justify-content:center;inline-size:27px;block-size:27px;padding:4px;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-secondary,#ccc);cursor:pointer}
 .dsm-cursor-key-icons button:hover:not(:disabled){background:var(--dsw-alias-bg-module-platform,#2a2b31);color:var(--dsw-alias-label-primary,#e6e6e6)}

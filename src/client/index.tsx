@@ -7,9 +7,8 @@
 import type { ReactElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import { CursorApprovalStop, type ApprovalStopAction } from './CursorApprovalStop.tsx'
 import { CursorSettingsCard } from './CursorSettingsCard.tsx'
 import {
@@ -30,7 +29,10 @@ export const name = 'dsh-cursor-connect-client'
 
 export const inject = ['slots', 'locale']
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+/** DSH 0.3 的渲染器按模块管理样式安装、隔离和卸载。 */
+export const stylesheets = { 'card.css': { text: () => CURSOR_CARD_CSS } }
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     'settings.cursor': CursorSettingsKey
   }
@@ -127,12 +129,16 @@ async function cancelConversation(ctx: CursorClientContext, sessionId: string): 
   const conversation = scope.get('conversation')
   if (!isRecord(conversation) || !isCallable(conversation.cancel)) return false
   const result = await conversation.cancel()
-  return isRecord(result) && result.ok === true
+  // 0.3 的 conversation.cancel 成功时无返回值，失败时抛错。旧版返回操作结果。
+  return result === undefined || (isRecord(result) && result.ok === true)
 }
 
 export function apply(ctx: CursorClientContext): void {
   try {
-    installPluginStyle('card', CURSOR_CARD_CSS)
+    const modules: unknown = ctx.get('modules')
+    if (!isRecord(modules) || !isCallable(modules.subscribeModules) || !isCallable(modules.activeRecords)) {
+      ctx.effect(() => installPluginStyle('card', CURSOR_CARD_CSS), 'dsh-cursor-connect: legacy styles')
+    }
     ctx.effect(
       () => ctx.locale.register(SETTINGS_NAMESPACE, cursorLocales),
       'dsh-cursor-connect: settings copy',

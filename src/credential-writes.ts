@@ -1,6 +1,7 @@
 /** 同一 DSH 宿主内串行写入设置与保管库，记录委派可使用的凭据代数。 */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { hostRoot } from './cordis-root.ts'
 
 const CREDENTIAL_WRITES_SERVICE = 'dsh-cursor-connect:credential-writes'
 
@@ -47,7 +48,7 @@ function createCredentialWrites(): CursorCredentialWrites {
 
 /** 清除请求可跨插件卸载继续执行，由同一宿主根上下文保留保护状态。 */
 export function cursorCredentialWritesOf(ctx: Context): CursorCredentialWrites {
-  const root = ctx.root
+  const root = hostRoot(ctx)
   if (root === undefined || typeof root.get !== 'function' || typeof root.provide !== 'function') {
     return createCredentialWrites()
   }

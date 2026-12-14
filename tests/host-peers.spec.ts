@@ -5,7 +5,9 @@
  * 都不能出现裸的包名导入；宿主那一半仍然把 schemastery 留在外面。
  */
 import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 
 const root = resolve(dirname(import.meta.dirname), '.')
@@ -54,9 +56,39 @@ describe('CLI 不静态引用宿主 peer', () => {
     expect(offenders).toEqual([])
   })
 
-  it.skipIf(!built)('宿主入口仍然外置 schemastery', () => {
+  it.skipIf(!built)('宿主入口与声明文件只引用外部宿主包', () => {
     const specifiers = specifiersOf(join(libDir, 'index.js'))
-    expect(specifiers).toContain('@deepseek-ai/schemastery')
+    expect(specifiers).toEqual(expect.arrayContaining([
+      '@deepseek-ai/cordis', '@deepseek-ai/schemastery', '@deepseek-ai/dsh-llm',
+      '@deepseek-ai/dsh-llm-pi-ai', '@earendil-works/pi-ai', '@earendil-works/pi-ai/api/openai-completions.lazy',
+    ]))
+    const types = readFileSync(join(libDir, 'index.d.ts'), 'utf8')
+    expect(types).toContain('@deepseek-ai/dsh-attachment')
+    expect(types).not.toMatch(/@module @deepseek-ai\/|node_modules[\\/]/u)
+  })
+
+  it.skipIf(!built)('客户端工厂按包名加载，React 和 JSX 运行时由宿主提供', () => {
+    const code = readFileSync(join(libDir, 'client.js'), 'utf8')
+    interface ClientModule {
+      id: string
+      factory(load: (id: string) => unknown): { inject: string[], apply: unknown }
+      meta(): { stylesheets: Record<string, { text(): string }> }
+    }
+    const registered: ClientModule[] = []
+    runInNewContext(code, { window: { __ModuleLoader__: { load: (entry: ClientModule) => registered.push(entry) } } })
+    const entry = registered[0]
+    if (entry === undefined) throw new Error('未登记客户端模块')
+    expect(entry.id).toBe('dsh-cursor-connect')
+    const require = createRequire(import.meta.url)
+    const imports = new Set<string>()
+    const client = entry.factory(id => {
+      imports.add(id)
+      return require(id)
+    })
+    expect([...imports].sort()).toEqual(['react', 'react/jsx-runtime'])
+    expect(client.inject).toEqual(['slots', 'locale'])
+    expect(typeof client.apply).toBe('function')
+    expect(entry.meta().stylesheets['card.css']?.text()).toContain('.dsm-cursor-card')
   })
 
   it('从 src/bin.ts 走到的源码没有宿主 peer 导入', () => {

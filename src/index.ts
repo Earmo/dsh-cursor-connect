@@ -334,10 +334,23 @@ export function apply(ctx: Context, config: Config): void {
     ctx.logger.error?.(`dsh-cursor-connect: provider registration failed (${name})`)
   })
 
+  // DSH 0.3 的 connection.admit 经 Cordis 代理读取子服务 connection.authentication；
+  // 在含该子服务的宿主上按需注入，旧宿主继续直接读取 ctx.get('connection')。
+  let connectionCtx: Context = ctx
+  if (profileDirectory !== undefined) {
+    ctx.inject(['connection', 'connection.authentication'], (scoped) => {
+      if (typeof scoped.get !== 'function') return
+      connectionCtx = scoped
+      return () => {
+        if (connectionCtx === scoped) connectionCtx = ctx
+      }
+    })
+  }
+
   ctx.inject(['webServer'], (webCtx) => {
     const host = webCtx as unknown as WebHost
     return registerCursorWebRoutes(host.webServer, {
-      ...profileDirectory === undefined ? {} : { auth: { auth, admit: req => browserAdmission(ctx.get('connection'), req) } },
+      ...profileDirectory === undefined ? {} : { auth: { auth, admit: req => browserAdmission(connectionCtx.get('connection'), req) } },
       async savedKey() {
         if (disposed || (await auth.read()).status.busy) return undefined
         const fromSettings = settingsKey()

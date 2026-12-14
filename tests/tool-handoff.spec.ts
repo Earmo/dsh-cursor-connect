@@ -5,18 +5,20 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { AttachmentId, ImageVariantId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
 import { createMessage, createToolResultMessage, ToolCallId, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { withAbortSignal } from '../src/abortable.ts'
 import { createCursorAdapter } from '../src/adapter.ts'
 import type { CursorChatRuntime, CursorLocalAgent, CursorPrompt, CursorRunHandle, CursorUsage } from '../src/chat-runtime.ts'
 import { attachmentStoreFrom } from '../src/index.ts'
 import { DEFAULT_PENDING_CALL_TIMEOUT_MS, SDK_MCP_TOOL_TIMEOUT_MS, type TimeoutClock } from '../src/mcp-bridge.ts'
+import { createCursorSdkRuntime } from '../src/sdk-runtime.ts'
 import { DEFAULT_IDLE_RELEASE_MS } from '../src/session-pool.ts'
 import { DEFAULT_CANCEL_DEADLINE_MS } from '../src/shim.ts'
 import { createCursorShim, type CursorShim } from '../src/shim.ts'
 import type { TranscriptMessage } from '../src/transcript.ts'
-import { hasDshTokenMeter, openDshStopHost } from './dsh-stop-host-fixture.ts'
+import { hasDshMetrics, openDshStopHost } from './dsh-stop-host-fixture.ts'
 import { sendLoopback } from './loopback-request.ts'
+import { createSdkCallFixture, type SdkAction } from './sdk-call-correlation-fixture.ts'
 
 const readTool = {
   type: 'function',
@@ -271,6 +273,55 @@ describe('工具回交', () => {
     expect(usageValues(secondFrames)).toEqual(hasNewUsage ? [expectedUsage] : [])
   })
 
+  it.skipIf(!hasDshMetrics())('工具等待期间不伪造用量，随后用真实样本更新 DSH 速度和上下文', async () => {
+    const usage = { inputTokens: 40_000, outputTokens: 120, cacheReadTokens: 10_000, cacheWriteTokens: 0, totalTokens: 40_120 }
+    const ids = { agent_id: 'offline-agent', run_id: 'offline-run' }
+    const assistant = (text: string): SdkAction => ({
+      kind: 'message', message: { type: 'assistant', ...ids, message: { role: 'assistant', content: [{ type: 'text', text }] } },
+    })
+    const fixture = createSdkCallFixture([[
+      assistant('reading'), { kind: 'tools', rpcIds: [1] }, assistant('done'),
+      { kind: 'message', message: { type: 'usage', ...ids, usage } },
+    ]], { waitUsage: usage })
+    const shim = createCursorShim({
+      resolveApiKey: async () => 'crsr_test_key',
+      contextTokens: () => 200_000,
+      runtime: createCursorSdkRuntime(fixture.load),
+    })
+    opened.push(shim)
+    await shim.ready
+    const adapter = createCursorAdapter({ shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000 }] })
+    const host = await openDshStopHost(adapter, readTool.function, { tokenMeter: true })
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now++)
+    try {
+      const { meter } = host
+      if (meter === undefined) throw new Error('DSH metrics are unavailable')
+      const deadline = AbortSignal.timeout(10_000)
+      const pending = await withAbortSignal(deadline, () => host.start(brandString<Branded<'SessionId'>>('waiting-usage'), 'read notes'))
+      const { session } = pending.agent
+      await withAbortSignal(deadline, () => pending.requested)
+      expect(meter.sessionStats(session)).toMatchObject({ decodeTokens: 0, decodeMs: 0 })
+      expect(meter.contextPressure(session)).toEqual({ contextWindow: 200_000 })
+
+      pending.approve()
+      await withAbortSignal(deadline, () => pending.agent.whenIdle())
+      const stats = meter.sessionStats(session)
+      expect(stats).toMatchObject({ decodeTokens: 120 })
+      expect(stats).toHaveProperty('decodeMs', expect.any(Number))
+      if (typeof stats !== 'object' || stats === null || !('decodeMs' in stats)) throw new Error('missing decode time')
+      expect(stats.decodeMs).toBeGreaterThan(0)
+      expect(meter.contextPressure(session)).toMatchObject({ contextWindow: 200_000, pressureTokens: 40_000 })
+      expect(meter.tokenUsage(session)).toStrictEqual({
+        uncachedInputTokens: 30_000, outputTokens: 120, cacheReadTokens: 10_000, cacheWriteTokens: 0,
+      })
+      expect(fixture.sendCount).toBe(1)
+    } finally {
+      clock.mockRestore()
+      await host.close()
+    }
+  })
+
   it('实际适配器转发错误续答的新增用量并保留失败状态', async () => {
     const initial: CursorUsage = {
       inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 120,
@@ -319,7 +370,7 @@ describe('工具回交', () => {
     })
   })
 
-  it.skipIf(!hasDshTokenMeter()).each([
+  it.skipIf(!hasDshMetrics()).each([
     {
       detail: '推理明细', correction: { reasoningTokens: 7 },
       finalCounts: { outputTokens: 24, totalTokens: 124 },
@@ -328,7 +379,7 @@ describe('工具回交', () => {
     {
       detail: '缓存读取', correction: { cacheReadTokens: 75 },
       finalCounts: { outputTokens: 20, totalTokens: 120 },
-      nextUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      nextUsage: undefined,
     },
   ])('DSH 宿主计量复现工具回交后迟到的$detail未补记', async ({ correction, finalCounts, nextUsage }) => {
     const initial: CursorUsage = {
@@ -369,7 +420,12 @@ describe('工具回交', () => {
       expect(replies[0]?.data).toHaveProperty('usage', {
         inputTokens: 40, outputTokens: 20, cacheReadTokens: 60, totalTokens: 120,
       })
-      expect(replies[1]?.data).toHaveProperty('usage', nextUsage)
+      if (nextUsage === undefined) {
+        expect(replies[1]?.data).not.toHaveProperty('usage')
+        expect(meter.contextPressure(session)).toMatchObject({ contextWindow: 200_000, pressureTokens: 100 })
+      } else {
+        expect(replies[1]?.data).toHaveProperty('usage', nextUsage)
+      }
       // 工单 18 跟踪修订原调用的宿主接口。当前重复快照不会增加计量。
       expect(meter.tokenUsage(session)).toStrictEqual({
         uncachedInputTokens: 40, outputTokens: finalCounts.outputTokens, cacheReadTokens: 60, cacheWriteTokens: 0,
@@ -379,9 +435,14 @@ describe('工具回交', () => {
       expect(turnStart).toBeGreaterThanOrEqual(0)
       expect(turnEnd).toBeGreaterThan(turnStart)
       const turnUsage = meter.deriveTurnTokenUsage(events.slice(turnStart, turnEnd + 1))
-      expect(turnUsage).toMatchObject({ uncachedInputTokens: 40, ...finalCounts })
-      expect(turnUsage).not.toHaveProperty('reasoningTokens')
-      expect(turnUsage).not.toHaveProperty('cacheReadTokens')
+      if (nextUsage === undefined) {
+        // 宿主只在每次请求都有样本时提供精确的整轮明细。
+        expect(turnUsage).toBeUndefined()
+      } else {
+        expect(turnUsage).toMatchObject({ uncachedInputTokens: 40, ...finalCounts })
+        expect(turnUsage).not.toHaveProperty('reasoningTokens')
+        expect(turnUsage).not.toHaveProperty('cacheReadTokens')
+      }
     } finally {
       await host.close()
     }

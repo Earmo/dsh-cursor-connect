@@ -55,12 +55,12 @@ export interface CursorAdapterModelSnapshot {
 interface AdapterRequest {
   readonly signal: AbortSignal | undefined
   readonly model: CursorAdapterModelSnapshot | undefined
-  reasoningTokens: number | undefined
+  usage: ChatChunk['usage']
 }
 
 export interface CursorAdapterRequestCapture {
   readonly requestId: string
-  readonly reasoningTokens: number | undefined
+  readonly usage: ChatChunk['usage']
   dispose(): void
 }
 
@@ -73,7 +73,7 @@ export interface CursorShim {
   readonly identitySignal: AbortSignal
   /** 回环 MCP 的根地址，路径里带令牌。ready 成功之后才可用。 */
   readonly mcpUrl: string
-  /** 关联宿主的回合信号与本次响应的推理明细。适配器结束读取时释放。 */
+  /** 关联宿主的回合信号与本次响应实际发送的用量。适配器结束读取时释放。 */
   captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot): CursorAdapterRequestCapture
   invalidateIdentity?(): void
   close(): Promise<void>
@@ -288,14 +288,14 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     const captured: AdapterRequest = {
       signal: signal === undefined ? identity.signal : AbortSignal.any([signal, identity.signal]),
       model,
-      reasoningTokens: undefined,
+      usage: undefined,
     }
     if (!closeRequested) {
       adapterRequests.set(requestId, captured)
     }
     return {
       requestId,
-      get reasoningTokens() { return captured.reasoningTokens },
+      get usage() { return captured.usage },
       dispose() { adapterRequests.delete(requestId) },
     }
   }
@@ -1145,7 +1145,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     if (!writeChunk(res, chunk)) return
     const captured = adapterRequestFor(res.req)
     if (captured === undefined) return
-    captured.reasoningTokens = chunk.usage?.completion_tokens_details?.reasoning_tokens
+    captured.usage = chunk.usage
   }
 
   function watchHostStop(session: LiveRun, batch: readonly DispatchedToolCall[], signal: AbortSignal | undefined): boolean {

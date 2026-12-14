@@ -41,8 +41,8 @@ export function CursorDelegationSettings({ t, scope }: Props): ReactElement {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saveFailed'>('idle')
   const [fallback, setFallback] = useState<FallbackView>({ status: 'loading' })
   const [reload, setReload] = useState(0)
-  const lifecycle = useRef<AbortController>()
-  const saving = useRef<AbortController>()
+  const lifecycle = useRef<AbortController | undefined>(undefined)
+  const saving = useRef<AbortController | undefined>(undefined)
 
   useEffect(() => {
     const controller = new AbortController()

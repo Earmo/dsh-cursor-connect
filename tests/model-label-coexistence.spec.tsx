@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { Context } from '@deepseek-ai/cordis'
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SlotCore as SlotCoreType } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { LlmModelInfo } from '@deepseek-ai/dsh-llm'
 import { act } from 'react'
@@ -21,7 +21,24 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined
 }
 
+// 0.3 的包根只导出宿主 apply。用浏览器工厂读取实际 SlotCore，避免测试自造槽位排序。
+async function loadSlotCore(): Promise<typeof SlotCoreType> {
+  let core: typeof SlotCoreType | undefined
+  vi.stubGlobal('__ModuleLoader__', {
+    load(bundle: { id: string, factory: () => { SlotCore: typeof SlotCoreType } }) {
+      if (bundle.id === '@deepseek-ai/dsh-client-ui-slots') core = bundle.factory().SlotCore
+    },
+  })
+  try {
+    await import('@deepseek-ai/dsh-client-ui-slots/client')
+    if (core === undefined) throw new Error('未加载 DSH 客户端槽位')
+    return core
+  } finally {
+    vi.unstubAllGlobals()
+  }
+}
 
+const SlotCore = await loadSlotCore()
 const releases: Array<() => void> = []
 
 /** 对照 WorkBuddy 5.34.3 的外来行契约：只读目录 badge，不调用其他注册者。 */
@@ -34,7 +51,7 @@ interface DynamicRegistration {
   priority?: number
   locale?: string
   id?: string
-  children?: Record<string, { kind: 'single' | 'list', scope: 'root' }>
+  children?: Record<string, { kind: 'single' | 'list', scope: 'root' | 'session', inline?: boolean }>
 }
 
 function mountedLabels(order: 'cursor-first' | 'catalog-first') {
@@ -44,10 +61,10 @@ function mountedLabels(order: 'cursor-first' | 'catalog-first') {
   const disposeParent = register({
     name: 'root',
     children: {
-      [CURSOR_MODEL_LABEL_SLOT]: { kind: 'single', scope: 'root' },
+      [CURSOR_MODEL_LABEL_SLOT]: { kind: 'single', scope: 'session', inline: true },
       'settings.section': { kind: 'list', scope: 'root' },
       'conversation.composer.dock': { kind: 'list', scope: 'root' },
-      'conversation.session.header.utilities': { kind: 'list', scope: 'root' },
+      'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
     },
   }, () => null)
   releases.push(disposeParent)
@@ -70,7 +87,7 @@ function mountedLabels(order: 'cursor-first' | 'catalog-first') {
         register,
       },
       locale: { register: () => () => {}, bind: bindLocale },
-      get: () => undefined,
+      get: (name: string) => name === 'modules' ? { activeRecords() {}, subscribeModules() {} } : undefined,
       effect(run: () => (() => void) | void): () => void {
         const dispose = run()
         if (dispose !== undefined) effects.push(dispose)
@@ -79,6 +96,7 @@ function mountedLabels(order: 'cursor-first' | 'catalog-first') {
     }
     // 仅替换 Cordis 依赖面，运行实际 Cursor 客户端 apply 与 effect disposer。
     apply(client as unknown as CursorClientContext)
+    expect(document.querySelector('style[data-plugin-css="card"]')).toBeNull()
     const dispose = (): void => {
       for (const release of effects.splice(0).reverse()) release()
     }

@@ -18,16 +18,16 @@
 
 ## 二、版本状态记录
 
-发布前核对日期：**2026-12-09（Asia/Singapore，UTC+8）**。下表记录准备 `1.1.11` 时的线上基线；后续发布状态以实际 Release、市场 PR 和交付记录为准。
+发布前核对日期：**2026-12-14（Asia/Singapore，UTC+8）**。下表记录准备 `1.2.0` 时的线上基线；后续发布状态以实际 Release、市场 PR 和交付记录为准。
 
 | 位置 | 核对结果 |
 | --- | --- |
-| 公开 Release | [v1.1.10](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.1.10)，发布于 2026-12-06 01:03:15 +08:00 |
-| Release 对应提交 | `aeba5677d6e52f6b2fc4255ac832f70ef66cb865` |
-| fork 市场条目 | `tarball` 指向 `v1.1.10` |
-| 公共市场条目 | `tarball` 指向 `v1.1.10` |
-| 上一版市场 PR | [#21305](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21305)，`Earmo:main` → `awesome-dsh-plugin:main`，已于 2026-12-07 18:19:57 +08:00 合并 |
-| 本地待发布版本 | [package.json](../package.json) 与[更新日志](../CHANGELOG.md)为 `1.1.11`；当次查询未发现对应远端标签或 Release，发布前仍须重查 |
+| 公开 Release | [v1.1.11](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.1.11)，发布于 2026-12-09 09:23:47 +08:00 |
+| Release 对应提交 | `89875511540928f2e80dc77c2a22d827dd63d9ac` |
+| fork `main` 市场条目 | `tarball` 指向 `v1.1.10`（`v1.1.11` 使用独立分支 `release-cursor-1-1-11` 提交 PR） |
+| 公共市场条目 | `tarball` 指向 `v1.1.11` |
+| 上一版市场 PR | [#21920](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21920)，`Earmo:release-cursor-1-1-11` → `awesome-dsh-plugin:main`，已于 2026-12-10 00:20:34 +08:00 合并 |
+| 本次待发布版本 | [package.json](../package.json) 与[更新日志](../CHANGELOG.md)为 `1.2.0`；当次查询未发现对应远端标签或 Release |
 
 公开 `v1.1.10` 的预构建包：
 
@@ -39,7 +39,7 @@
 
 2026-12-07 曾仅根据落后的本地版本，将 ACP 续接修复打成 `1.1.10` 并安装；公开 `1.1.10` 当时已经存在，其内容是默认思考档位与调用身份隔离修复。本地同名包 SHA-256 为 `edaecde1611551766eb4bd7110c9dc9f2cbb9d69133ee53cc578e817135ada82`，与公开包不同。
 
-2026-12-07 的文档维护将源码版本归入待发布 `1.1.11`，当时没有重新安装或修改线上 Release、市场。2026-12-09 发布准备改从公开 `v1.1.10` 提交建立独立工作树，按文件核对并合入 ACP 修复，保留已发布的依赖兼容修复和分发资源。本机此前安装的同号构建不能据版本字符串认定为公开发行包；后续交付要核对包哈希。旧本地包保留作恢复依据，不再作为新发行包上传。
+2026-12-07 的文档维护将源码版本归入待发布 `1.1.11`，当时没有重新安装或修改线上 Release、市场。2026-12-09 起发布准备改从公开 `master` 提交建立独立工作树，按文件核对并合入新改动，保留已发布的依赖兼容修复和分发资源。本机此前安装的同号构建不能据版本字符串认定为公开发行包；后续交付要核对包哈希。旧本地包保留作恢复依据，不再作为新发行包上传。
 
 ## 三、版本预检
 
@@ -119,7 +119,7 @@ tarball: https://github.com/Earmo/dsh-cursor-connect/releases/download/vX.Y.Z/ds
 
 ### 4. 更新 PR 并确认公共市场
 
-上一版 [#21305](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21305) 已合并，不能再用于新版本。执行时查询本插件适用的开放 PR：需要更新同一条目且 PR 仍开放时，修改原 head 分支并同步标题和说明，检查 PR 差异仅含本次目标；不要重复开 PR。
+上一版 [#21920](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21920) 与更早的 [#21305](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21305) 均已合并，不能再用于新版本。执行时查询本插件适用的开放 PR：需要更新同一条目且 PR 仍开放时，修改原 head 分支并同步标题和说明，检查 PR 差异仅含本次目标；不要重复开 PR。
 
 没有适用的开放 PR 时，在已推送且已核对的 head 分支上创建新 PR。下面是 head 为 `Earmo:main` 时的命令模板，实际分支不同时必须替换：
 

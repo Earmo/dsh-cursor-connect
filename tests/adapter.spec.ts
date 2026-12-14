@@ -265,6 +265,47 @@ describe('Cursor provider 适配器', () => {
     }
   })
 
+  it.each([
+    { label: '缺失', reported: false },
+    { label: '真实为零', reported: true },
+  ])('用量$label时，适配器保留缺失与真实零的区别', async ({ reported }) => {
+    const shim = createCursorShim({
+      resolveApiKey: async () => 'crsr_test_key',
+      contextTokens: () => 200_000,
+      runtime: createCursorSdkRuntime(() => ({
+        Cursor: { models: { list: async () => [] } },
+        Agent: {
+          async create() {
+            return {
+              async send() {
+                return {
+                  async *stream() { yield { type: 'assistant', message: { content: [{ type: 'text', text: 'done' }] } } },
+                  async cancel() {},
+                  async wait() {
+                    return reported
+                      ? { status: 'finished', usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 } }
+                      : { status: 'finished' }
+                  },
+                }
+              },
+              close() {},
+            }
+          },
+        },
+      })),
+    })
+    opened.push(shim)
+    await shim.ready
+    const adapter = createCursorAdapter({ shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000 }] })
+    const user = createMessage({ role: 'user', content: [{ type: 'text', text: 'offline' }], source: { kind: 'user' } })
+    const chunks = []
+    for await (const chunk of adapter.stream({ provider: 'cursor', model: 'default', messages: [user] })) chunks.push(chunk)
+    expect(chunks.filter(chunk => chunk.type === 'usage')).toEqual(reported ? [
+      { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } },
+    ] : [])
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
   it('宿主提前停止读取时取消回环运行', async () => {
     const ended = Promise.withResolvers<void>()
     const cancel = vi.fn(async () => { ended.resolve() })
@@ -569,6 +610,10 @@ describe('Cursor provider 适配器', () => {
       shim,
       models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000, supportsImages: true }],
       resolveAttachments: () => store,
+    })
+    // 20 MiB 的 Base64 总预算分为 20 份，每份能容纳 768 KiB 原图数据。
+    expect(adapter.imageRequestTarget('cursor', 'default', ref)).toMatchObject({
+      maxImageBytes: 768 * 1024, imageTargetBytes: 768 * 1024,
     })
     const callId = ToolCallId('call-shot')
     for await (const _chunk of adapter.stream({
