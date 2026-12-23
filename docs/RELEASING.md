@@ -18,16 +18,16 @@
 
 ## 二、版本状态记录
 
-发布前核对日期：**2026-12-14（Asia/Singapore，UTC+8）**。下表记录准备 `1.2.0` 时的线上基线；后续发布状态以实际 Release、市场 PR 和交付记录为准。
+**2026-12-23（Asia/Singapore，UTC+8）** 核对了 `1.2.1` 发布前的线上版本。后续状态以实际 Release、市场 PR 和交付记录为准。
 
 | 位置 | 核对结果 |
 | --- | --- |
-| 公开 Release | [v1.1.11](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.1.11)，发布于 2026-12-09 09:23:47 +08:00 |
-| Release 对应提交 | `89875511540928f2e80dc77c2a22d827dd63d9ac` |
-| fork `main` 市场条目 | `tarball` 指向 `v1.1.10`（`v1.1.11` 使用独立分支 `release-cursor-1-1-11` 提交 PR） |
-| 公共市场条目 | `tarball` 指向 `v1.1.11` |
-| 上一版市场 PR | [#21920](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21920)，`Earmo:release-cursor-1-1-11` → `awesome-dsh-plugin:main`，已于 2026-12-10 00:20:34 +08:00 合并 |
-| 本次待发布版本 | [package.json](../package.json) 与[更新日志](../CHANGELOG.md)为 `1.2.0`；当次查询未发现对应远端标签或 Release |
+| 公开 Release | [v1.2.0](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.2.0)，发布于 2026-12-14 14:37:11 +08:00 |
+| Release 对应提交 | `d7a629b6cc9f38cf175242b20c9d783f4926055b` |
+| fork `main` 市场条目 | `tarball` 指向 `v1.1.10`。`v1.2.0` 使用独立分支 `release-cursor-1-2-0` 提交 PR |
+| 公共市场条目 | `tarball` 指向 `v1.2.0` |
+| 上一版市场 PR | [#22937](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22937)，`Earmo:release-cursor-1-2-0` → `awesome-dsh-plugin:main`，已于 2026-12-15 00:30:00 +08:00 合并 |
+| 发布前的本地版本 | `1.2.1-local.20261222`，核对时 `v1.2.1` 尚无远端标签、草稿或公开 Release |
 
 公开 `v1.1.10` 的预构建包：
 
@@ -51,7 +51,7 @@ gh api --paginate 'repos/Earmo/dsh-cursor-connect/releases?per_page=100' --jq '.
 gh api --paginate 'repos/Earmo/dsh-cursor-connect/tags?per_page=100' --jq '.[].name'
 gh api 'repos/Earmo/awesome-dsh-plugin/contents/data/plugins/Earmo__dsh-cursor-connect.yml?ref=main' -H 'Accept: application/vnd.github.raw'
 gh api 'repos/awesome-dsh-plugin/awesome-dsh-plugin/contents/data/plugins/Earmo__dsh-cursor-connect.yml?ref=main' -H 'Accept: application/vnd.github.raw'
-gh pr view 21305 --repo awesome-dsh-plugin/awesome-dsh-plugin --json state,mergedAt,headRefName,baseRefName,url
+gh pr list --repo awesome-dsh-plugin/awesome-dsh-plugin --state open --search '"dsh-cursor-connect" in:title,body' --json number,title,headRefName,baseRefName,url
 ```
 
 - 选择高于已有相关版本、且未被标签或 Release 占用的版本；同时检查草稿和预发布。不能只看本地清单、更新日志或 GitHub 的 `latest` 标记。
@@ -119,7 +119,7 @@ tarball: https://github.com/Earmo/dsh-cursor-connect/releases/download/vX.Y.Z/ds
 
 ### 4. 更新 PR 并确认公共市场
 
-上一版 [#21920](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21920) 与更早的 [#21305](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21305) 均已合并，不能再用于新版本。执行时查询本插件适用的开放 PR：需要更新同一条目且 PR 仍开放时，修改原 head 分支并同步标题和说明，检查 PR 差异仅含本次目标；不要重复开 PR。
+已合并的 PR（如 [#22937](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22937)）不能再用于新版本。执行时查询本插件适用的开放 PR。若已有更新同一条目的开放 PR，修改原 head 分支并同步标题和说明，确认差异仅含本次目标，避免重复开 PR。
 
 没有适用的开放 PR 时，在已推送且已核对的 head 分支上创建新 PR。下面是 head 为 `Earmo:main` 时的命令模板，实际分支不同时必须替换：
 

@@ -68,7 +68,7 @@ interface HostMeter {
 }
 
 /** 旧的宿主夹具目录可能只含审批测试需要的模块。 */
-export function hasDshMetrics(): boolean {
+export function hasDshMetrics(options: { timeContext?: boolean } = {}): boolean {
   const root = process.env.DSH_TEST_HOST_ROOT
   if (root === undefined) return false
   const resolve = createRequire(join(root, 'package.json')).resolve
@@ -76,6 +76,7 @@ export function hasDshMetrics(): boolean {
     resolve('@deepseek-ai/dsh-token-meter')
     resolve('@deepseek-ai/dsh-token-meter/client')
     resolve('@deepseek-ai/dsh-session-stats')
+    if (options.timeContext) resolve('@deepseek-ai/dsh-time-context')
     return true
   } catch (error) {
     if (error instanceof Error && 'code' in error
@@ -87,7 +88,7 @@ export function hasDshMetrics(): boolean {
 export async function openDshStopHost(
   adapter: LlmAdapter,
   tool: ToolSchema,
-  options: { tokenMeter?: boolean } = {},
+  options: { tokenMeter?: boolean, timeContext?: boolean } = {},
 ): Promise<{
   start(sessionId: SessionId, prompt: string): Promise<ApprovalSession>
   meter?: HostMeter
@@ -132,6 +133,9 @@ export async function openDshStopHost(
     }
     await ctx.plugin(await load<Plugin>(splitSession ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native'))
     await ctx.plugin((await load<{ default: Plugin }>('dsh-agent-loop')).default, splitSession ? {} : { agents: [] })
+    if (options.timeContext) {
+      await ctx.plugin(await load<Plugin>('dsh-time-context'), { refreshIntervalMs: 0 })
+    }
     ctx.llm.registerAdapter(['cursor'], adapter)
     const onApproval = ctx.on as (event: 'approval/request', answer: (request: ApprovalRequest) => Promise<ApprovalAnswer>) => void
     onApproval.call(ctx, 'approval/request', async (request) => {

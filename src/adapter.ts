@@ -241,7 +241,7 @@ class CursorPiAiAdapter extends PiAiAdapter {
     const signal = options.signal === undefined
       ? models.identitySignal
       : AbortSignal.any([options.signal, models.identitySignal])
-    const capture = this.shim.captureAdapterRequest(signal, snapshot)
+    const capture = this.shim.captureAdapterRequest(signal, snapshot, toolReminders(options.messages))
     const scope: CursorRequestScope = { requestId: capture.requestId, reasoningEffort: options.reasoningEffort }
     try {
       while (true) {
@@ -265,11 +265,22 @@ class CursorPiAiAdapter extends PiAiAdapter {
           }
         }
         if (chunk.type === 'usage') {
-          // pi-ai 在没有用量的结束帧上也会产生零值；只接受本次回环实际发送的样本。
+          // 正常结束时，累计用量通过本次请求独立传回，避免 pi-ai 将其视为单次上下文。
+          // 缺少 SDK 样本时忽略 pi-ai 生成的零值。缓存读取已包括在输入里。
           const usage = capture.usage
           if (usage === undefined) continue
+          const cacheReadTokens = usage.prompt_tokens_details.cached_tokens
           const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens
-          yield reasoningTokens === undefined ? chunk : { ...chunk, usage: { ...chunk.usage, reasoningTokens } }
+          yield {
+            type: 'usage',
+            usage: {
+              inputTokens: usage.prompt_tokens - cacheReadTokens,
+              outputTokens: usage.completion_tokens,
+              totalTokens: usage.total_tokens,
+              ...cacheReadTokens > 0 ? { cacheReadTokens } : {},
+              ...reasoningTokens === undefined ? {} : { reasoningTokens },
+            },
+          }
           continue
         }
         yield chunk
@@ -299,6 +310,41 @@ function modelSnapshot(
 function withDefaultThinking(options: GenerateOptions, defaultLevel: string | undefined): GenerateOptions {
   if (options.reasoningEffort !== undefined || defaultLevel === undefined) return options
   return { ...options, reasoningEffort: ReasoningEffortId(defaultLevel) }
+}
+
+// 这些来源由 DSH 的消息生产者声明。pi-ai 序列化以后只剩 user 角色，无法再区分用户输入。
+const TOOL_REMINDER_SOURCES = new Set(['time-context', 'runtime-context', 'tool-jobs'])
+
+/** 仅记录紧跟工具结果的纯文本通知。遇到真实输入、摘要或未知来源时保留完整重建语义。 */
+function toolReminders(messages: GenerateOptions['messages']): string[] {
+  const texts: string[] = []
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role === 'tool') {
+      return texts.length > 0 && hasCompleteToolBatch(messages, index) ? texts.reverse() : []
+    }
+    if (message?.role !== 'user' || !TOOL_REMINDER_SOURCES.has(message.source?.kind ?? '')) return []
+    const [block] = message.content
+    if (message.content.length !== 1 || block?.type !== 'text' || block.text === '') return []
+    texts.push(block.text)
+  }
+  return []
+}
+
+/** pi-ai 会给缺失的并行结果合成占位。附加提醒前先核对宿主实际收到的编号。 */
+function hasCompleteToolBatch(messages: GenerateOptions['messages'], last: number): boolean {
+  const results = new Set<string>()
+  for (let cursor = last; cursor >= 0; cursor -= 1) {
+    const message = messages[cursor]
+    if (message?.role === 'tool') {
+      results.add(message.toolCallId)
+      continue
+    }
+    if (message?.role !== 'assistant') return false
+    const calls = message.content.filter(block => block.type === 'tool-call')
+    return calls.length === results.size && calls.every(call => results.delete(call.id))
+  }
+  return false
 }
 
 /** 同批每个调用只保留首份结果，文本、图片和失败状态一起保留或排除。 */

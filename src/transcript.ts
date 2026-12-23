@@ -453,10 +453,12 @@ export interface RebuildTranscript {
  *
  * @param messages - OpenAI 形状的消息，按对话顺序。
  * @param budgetTokens - 重建文本的 token 上限。非正数按 1 处理。
+ * @param reminders - 已核实来源并从消息尾部分离的宿主通知，随本批工具结果一起保留。
  */
 export function rebuildTranscript(
   messages: readonly TranscriptMessage[],
   budgetTokens = DEFAULT_CONTEXT_TOKENS,
+  reminders: readonly string[] = [],
 ): RebuildTranscript {
   const budget = Number.isFinite(budgetTokens) && budgetTokens > 0 ? Math.floor(budgetTokens) : 1
   let system = systemPromptText(messages)
@@ -465,6 +467,16 @@ export function rebuildTranscript(
     const turn = turnOf(message, messages[index - 1], index === latestUser ? 'omit' : 'mark')
     return turn === undefined ? [] : [turn]
   })
+  if (reminders.length > 0) {
+    // 通知不独占最后一轮，避免长结果被整条丢弃，或最新用户图被当成历史图片。
+    const last = turns[lastContentIndex(turns)]
+    const note = reminders.join('\n\n')
+    if (last?.role === 'tool') {
+      last.text += `\n\n[DSH context]\n${note}`
+    } else {
+      turns.push({ role: 'user', text: note })
+    }
+  }
   let trimmed = false
   const fits = (): boolean => estimateTokens(render(system, turns, trimmed, budget)) <= budget
 

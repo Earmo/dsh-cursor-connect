@@ -55,6 +55,7 @@ export interface CursorAdapterModelSnapshot {
 interface AdapterRequest {
   readonly signal: AbortSignal | undefined
   readonly model: CursorAdapterModelSnapshot | undefined
+  readonly reminders: readonly string[]
   usage: ChatChunk['usage']
 }
 
@@ -73,8 +74,8 @@ export interface CursorShim {
   readonly identitySignal: AbortSignal
   /** 回环 MCP 的根地址，路径里带令牌。ready 成功之后才可用。 */
   readonly mcpUrl: string
-  /** 关联宿主的回合信号与本次响应实际发送的用量。适配器结束读取时释放。 */
-  captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot): CursorAdapterRequestCapture
+  /** 在进程内关联回合信号、已知来源的宿主提醒和本次用量，适配器结束读取时释放。 */
+  captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot, reminders?: readonly string[]): CursorAdapterRequestCapture
   invalidateIdentity?(): void
   close(): Promise<void>
 }
@@ -283,11 +284,16 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     for (const run of starting) stopStarting(run)
   }
 
-  function captureAdapterRequest(signal?: AbortSignal, model?: CursorAdapterModelSnapshot): CursorAdapterRequestCapture {
+  function captureAdapterRequest(
+    signal?: AbortSignal,
+    model?: CursorAdapterModelSnapshot,
+    reminders: readonly string[] = [],
+  ): CursorAdapterRequestCapture {
     const requestId = randomUUID()
     const captured: AdapterRequest = {
       signal: signal === undefined ? identity.signal : AbortSignal.any([signal, identity.signal]),
       model,
+      reminders,
       usage: undefined,
     }
     if (!closeRequested) {
@@ -409,14 +415,17 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     const sessionId = requestSessionId(req)
     const snapshot = adapterRequest?.model?.modelId === modelId ? adapterRequest.model : undefined
     const supportsImages = snapshot?.supportsImages ?? (options.supportsImages?.(modelId) === true)
-    const trailingMessages = continuationToolMessages(messages)
+    // 续接只看本批工具和图片。保留完整消息计算历史指纹，重建时仍按原顺序发送全部提醒。
+    const reminders = matchingToolReminders(messages, adapterRequest?.reminders)
+    const toolContext = reminders.length === 0 ? messages : messages.slice(0, -reminders.length)
+    const trailingMessages = continuationToolMessages(toolContext)
     const trailing = collectToolResults(trailingMessages, supportsImages)
     const current = trailing.length > 0 ? trailing : collectToolResults(messages, supportsImages)
     const matched = findSession(sessions, current)
-    const readImages = latestUserImages(messages)
+    const readImages = latestUserImages(toolContext)
     const images = readImages.images
     const contextTokens = snapshot?.contextTokens ?? options.contextTokens(modelId)
-    const rebuilt = rebuildTranscript(messages, contextTokens)
+    const rebuilt = rebuildTranscript(toolContext, contextTokens, reminders)
     if (readImages.invalid) {
       writeJson(res, 400, { error: { message: 'image could not be read', code: 'invalid_request_error' } })
       return
@@ -453,11 +462,11 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         : owned.apiKey !== apiKey ? 'identity-changed'
           : owned.selectionKey !== selectionKey ? 'model-selection-changed'
             : owned.compacted ? 'cursor-compacted'
-              : userFollowsToolResult(messages) ? 'user-after-tool-result'
+              : userFollowsToolResult(toolContext) ? 'user-after-tool-result'
                 : continuationMismatchReason(
                   owned.pendingFingerprint ?? owned.fingerprint,
                   fingerprint,
-                  messages,
+                  toolContext,
                   owned.turnText,
                   owned.issuedCalls,
                 )
@@ -468,7 +477,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       owned.toolRun.replaceTools(requestedTools(body.tools))
       owned.pendingFingerprint = fingerprint
       owned.isIncrementalSend = false
-      settleMatching(owned, current, supportsImages ? continuationToolImagesByCall(messages) : undefined, referenceNote)
+      settleMatching(owned, current, supportsImages ? continuationToolImagesByCall(toolContext) : undefined, referenceNote, reminders)
       const outcome = await drive(res, owned, modelId, () => undefined, signal)
       if (outcome !== 'auth-retry') return
       const retry = await finishAuth(res, owned, true, () => undefined, signal)
@@ -501,11 +510,11 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     }
     const tools = requestedTools(body.tools)
     const history = claim.kind === 'claimed'
-      ? filterRecoveryResults(messages, trailingMessages, claim.keptResultIds)
-      : messages
-    const transcript = history === messages ? rebuilt : rebuildTranscript(history, contextTokens)
+      ? filterRecoveryResults(toolContext, trailingMessages, claim.keptResultIds)
+      : toolContext
+    const transcript = history === toolContext ? rebuilt : rebuildTranscript(history, contextTokens, reminders)
     const promptImages = supportsImages
-      ? [...images, ...continuationToolImages(messages, new Set(transcript.keptToolResults))]
+      ? [...images, ...continuationToolImages(toolContext, new Set(transcript.keptToolResults))]
       : images
     const sendFull = (canRetry: boolean): Promise<'done' | 'auth'> => startRun(
       res,
@@ -1132,20 +1141,27 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     created: number,
   ): void {
     const failure = session.failure
+    const reason = failure === undefined ? 'stop' : wireFinishReason(failure)
+    const final = finishChunk(id, created, modelId, reason, takeUnreportedUsage(session.usage))
     if (failure !== undefined && !session.started) {
+      // 首字节前发生的错误没有 SSE 结束帧，但 SDK 仍可能报告实际用量。
+      const captured = adapterRequestFor(res.req)
+      if (captured !== undefined) captured.usage = final.usage
       writeJson(res, failure.status, cursorChatFailureBody(failure))
       return
     }
-    const reason = failure === undefined ? 'stop' : wireFinishReason(failure)
-    writeUsageChunk(res, finishChunk(id, created, modelId, reason, takeUnreportedUsage(session.usage)))
+    writeUsageChunk(res, final)
     writeDone(res)
   }
 
   function writeUsageChunk(res: ServerResponse, chunk: ChatChunk): void {
-    if (!writeChunk(res, chunk)) return
     const captured = adapterRequestFor(res.req)
-    if (captured === undefined) return
-    captured.usage = chunk.usage
+    // Cursor 一次运行可包含多次模型调用。pi-ai 会将 stop 帧的累计输入当成单次窗口占用，
+    // 在已收到完整答复时误报溢出。仅适配器的正常结束帧改用进程内计量，直连和错误帧保持原样。
+    const { usage, ...withoutUsage } = chunk
+    const separate = captured !== undefined && chunk.choices[0].finish_reason === 'stop'
+    if (!writeChunk(res, separate ? withoutUsage : chunk)) return
+    if (captured !== undefined) captured.usage = usage
   }
 
   function watchHostStop(session: LiveRun, batch: readonly DispatchedToolCall[], signal: AbortSignal | undefined): boolean {
@@ -1436,22 +1452,39 @@ function endsWithToolResults(messages: readonly TranscriptMessage[]): boolean {
   return last !== undefined && last.role === 'tool'
 }
 
+/** 用适配器提供的来源和原文逐条核对序列化尾部，不能凭用户写出的标签判断来源。 */
+function matchingToolReminders(messages: readonly TranscriptMessage[], reminders?: readonly string[]): readonly string[] {
+  if (reminders === undefined || reminders.length === 0) return []
+  const start = messages.length - reminders.length
+  for (const [offset, text] of reminders.entries()) {
+    const message = messages[start + offset]
+    if (message?.role !== 'user') return []
+    const content = message.content
+    if (content === text) continue
+    if (!Array.isArray(content) || content.length !== 1) return []
+    const block: unknown = content[0]
+    if (!isRecord(block) || block.type !== 'text' || block.text !== text) return []
+  }
+  return reminders
+}
+
 function settleMatching(
   session: LiveRun,
   results: readonly ToolResultInput[],
-  imagesByCall?: ReturnType<typeof continuationToolImagesByCall>,
-  referenceNote = '',
+  imagesByCall: ReturnType<typeof continuationToolImagesByCall> | undefined,
+  referenceNote: string,
+  reminders: readonly string[],
 ): void {
-  let pendingNote = referenceNote
+  let notes = referenceNote === '' ? reminders : [referenceNote, ...reminders]
   for (const result of results) {
     const images = imagesByCall?.get(result.id)
     const parts: ToolContentPart[] = [
       ...result.parts,
       ...images?.map(image => ({ type: 'image' as const, ...image })) ?? [],
     ]
-    // 元数据独立成段；不改工具正文、失败状态或图片，也不伪造工具消息的 ACP 标签。
-    if (pendingNote !== '') parts.push({ type: 'text', text: pendingNote })
-    if (session.toolRun.settle(result.id, { parts, isError: result.isError })) pendingNote = ''
+    // 只随本批首个成功结算的结果附加一次，不改工具正文、失败状态或图片。
+    for (const text of notes) parts.push({ type: 'text', text })
+    if (session.toolRun.settle(result.id, { parts, isError: result.isError })) notes = []
   }
 }
 

@@ -322,6 +322,30 @@ describe('工具回交', () => {
     }
   })
 
+  it.each([
+    { hasText: false, detail: 'context_length_exceeded' },
+    { hasText: true, detail: 'context_window_exceeded' },
+    { hasText: false, detail: 'input exceeds the model context window' },
+    { hasText: true, detail: 'maximum context window exceeded' },
+  ])('Cursor 明确拒绝超长上下文时保留错误和真实计量（$detail）', async ({ hasText, detail }) => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [] }
+    const shim = await openShim(recorded, [{
+      text: hasText ? '部分内容' : '',
+      waitError: { status: 400, message: `${detail}: private fixture detail` },
+      waitUsage: { inputTokens: 30, outputTokens: 2, totalTokens: 32, cacheReadTokens: 20, cacheWriteTokens: 0 },
+    }])
+    opened.push(shim)
+    const adapter = createCursorAdapter({ shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000 }] })
+    const chunks = await collectStream(adapter.stream({
+      provider: 'cursor', model: 'default', messages: [{ role: 'user', content: [{ type: 'text', text: '测试' }] }],
+    }))
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED' } } })
+    expect(chunks.filter(chunk => chunk.type === 'usage')).toEqual([{
+      type: 'usage', usage: { inputTokens: 10, cacheReadTokens: 20, outputTokens: 2, totalTokens: 32 },
+    }])
+    expect(JSON.stringify(chunks)).not.toContain('private fixture detail')
+  })
+
   it('实际适配器转发错误续答的新增用量并保留失败状态', async () => {
     const initial: CursorUsage = {
       inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 120,
@@ -1263,6 +1287,55 @@ describe('工具回交', () => {
     const rebuilt = recorded.prompts[1] ?? ''
     expect(rebuilt).toContain(`${call.id}\nFIRST_PREVIEW`)
     expect(rebuilt).not.toContain('LATE_FAILURE')
+  })
+
+  it.each([false, true])('带有宿主提醒的图片结果保留工具图和失败状态，断连重建 %s', async disconnect => {
+    const requests: ClientRequest[] = []
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], requests }
+    const shim = await openShim(recorded, [
+      { calls: [{ name: 'read', arguments: { path: 'example.png' } }], text: 'continued' },
+      { text: 'rebuilt' },
+    ], { supportsImages: true })
+    opened.push(shim)
+    const store = toolImageStore(new Map([['input', 1], ['preview', 2]]))
+    const adapter = createCursorAdapter({
+      shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000, supportsImages: true }],
+      resolveAttachments: () => store,
+    })
+    const request = { provider: 'cursor', model: 'default', tools: [readTool.function] }
+    const image = (id: string) => ({
+      type: 'image' as const,
+      attachment: { attachmentId: AttachmentId(id), mediaType: 'image/png', bytes: 1, width: 1, height: 1 } satisfies ImageAttachmentRef,
+    })
+    const user = createMessage({ role: 'user', content: [{ type: 'text', text: '对比图片' }, image('input')], source: { kind: 'user' } })
+    const first = await collectStream(adapter.stream({ ...request, messages: [user] }))
+    const [call] = first.flatMap(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call' ? [chunk.block] : [])
+    const [mcp] = requests
+    if (call === undefined || mcp === undefined) throw new Error('未收到图片工具调用')
+    if (disconnect) {
+      mcp.destroy()
+      await waitUntil(() => recorded.closed === 1)
+    }
+    const second = await collectStream(adapter.stream({
+      ...request,
+      messages: [
+        user, createMessage({ role: 'assistant', content: [call], source: { kind: 'model', provider: 'cursor', model: 'default' } }),
+        createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: '预览失败' }, image('preview')], isError: true }),
+        createMessage({ role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: '时间提醒' }] }),
+      ],
+    }))
+    expect(second.at(-1)).toMatchObject({ reason: { kind: 'stop' } })
+    expect(recorded.created).toBe(disconnect ? 2 : 1)
+    if (disconnect) {
+      expect(recorded.images?.map(item => item.data)).toEqual(['AQ==', 'Ag=='])
+      expect(recorded.prompts[1]).toContain(`${call.id} failed\n预览失败`)
+      expect(recorded.prompts[1]?.split('时间提醒')).toHaveLength(2)
+    } else {
+      expect(recorded.lastResult).toEqual({ isError: true, content: [
+        { type: 'text', text: expect.stringContaining('预览失败') }, { type: 'image', data: 'Ag==', mimeType: 'image/png' },
+        { type: 'text', text: '时间提醒' },
+      ] })
+    }
   })
 
   it('并行调用已结算一项后 MCP 断连，其余结果仍可重建', async () => {

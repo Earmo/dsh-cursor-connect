@@ -148,6 +148,17 @@ describe('重建 prompt', () => {
     )
   })
 
+  it('重建时把尾部通知与当前工具结果一起裁剪，保留编号、状态和结果末尾', () => {
+    const tool = { role: 'tool', tool_call_id: 'call-last', is_error: true, content: `${'x'.repeat(800)}末尾` }
+    const rebuilt = rebuildTranscript([{ role: 'user', content: '核对' }, tool], 48, ['时间提醒', '后台任务结束'])
+    expect(rebuilt.keptToolResults).toEqual([tool])
+    expect(rebuilt.prompt).toContain('call-last failed')
+    expect(rebuilt.prompt).toContain('末尾')
+    expect(rebuilt.prompt).toContain('时间提醒')
+    expect(rebuilt.prompt).toContain('后台任务结束')
+    expect(rebuilt.prompt.length).toBeLessThanOrEqual(48 * 4)
+  })
+
   it('图片承载消息不会挤掉前面的工具结果，长结果只裁正文', () => {
     const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,aaaa' } }
     const rebuilt = rebuildTranscript([

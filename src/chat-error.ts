@@ -10,7 +10,7 @@
  * @module dsh-cursor-connect/chat-error
  */
 
-export type CursorChatFailureKind = 'auth' | 'quota' | 'model' | 'policy' | 'timeout' | 'unknown'
+export type CursorChatFailureKind = 'auth' | 'quota' | 'model' | 'policy' | 'context' | 'timeout' | 'unknown'
 
 export interface CursorChatFailure {
   kind: CursorChatFailureKind
@@ -32,6 +32,7 @@ const FAILURES = {
     code: 'content_policy_violation',
     message: 'We are unable to complete this request because it was blocked under the model provider\'s usage guidelines. Try a less sensitive prompt.',
   },
+  context: { kind: 'context', status: 400, code: 'context_length_exceeded', message: 'context length exceeded' },
   timeout: { kind: 'timeout', status: 408, code: 'timeout', message: 'request timeout' },
   unknown: { kind: 'unknown', status: 502, code: 'upstream_error', message: 'cursor upstream error' },
 } as const satisfies Record<CursorChatFailureKind, CursorChatFailure>
@@ -121,6 +122,11 @@ export function classifyCursorChatFailure(error: unknown): CursorChatFailure {
   if (isCursorCredentialRejected(error)) return { ...FAILURES.auth, credentialRejected: true }
   if (name === 'AuthenticationError' || status === 403) return FAILURES.auth
   if (name === 'RateLimitError' || status === 429 || mentionsQuota(message)) return FAILURES.quota
+  if (code === 'CONTEXT_LENGTH_EXCEEDED' || code === 'CONTEXT_WINDOW_EXCEEDED'
+    || /\bcontext[ _-](?:length|window)[ _-]exceeded\b|\bmaximum context (?:length|window)\b/i.test(message)
+    || /\b(?:input|prompt|request) exceeds (?:the )?(?:model(?:'s)? )?context (?:length|window)\b/i.test(message)) {
+    return FAILURES.context
+  }
   if (mentionsModel(message) || (name === 'ConfigurationError' && /model/i.test(message))) return FAILURES.model
   if (mentionsTimeout(message) || status === 408 || status === 504 || code === 'ETIMEDOUT') return FAILURES.timeout
   if (mentionsAuth(message) || (name === 'ConfigurationError' && /api[_ -]?key|unauthori[sz]ed/i.test(message))) {
