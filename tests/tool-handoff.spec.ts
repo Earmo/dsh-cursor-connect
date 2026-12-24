@@ -2,6 +2,7 @@ import { channel } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import { request as httpRequest, ServerResponse, type ClientRequest } from 'node:http'
 import { setImmediate as nextTurn } from 'node:timers/promises'
+import type { SDKCustomTool, SendOptions } from '@cursor/sdk'
 import { AttachmentId, ImageVariantId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
 import { createMessage, createToolResultMessage, ToolCallId, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
@@ -10,7 +11,7 @@ import { withAbortSignal } from '../src/abortable.ts'
 import { createCursorAdapter } from '../src/adapter.ts'
 import type { CursorChatRuntime, CursorLocalAgent, CursorPrompt, CursorRunHandle, CursorUsage } from '../src/chat-runtime.ts'
 import { attachmentStoreFrom } from '../src/index.ts'
-import { DEFAULT_PENDING_CALL_TIMEOUT_MS, SDK_MCP_TOOL_TIMEOUT_MS, type TimeoutClock } from '../src/mcp-bridge.ts'
+import { createMcpBridge, DEFAULT_PENDING_CALL_TIMEOUT_MS, LOCAL_TOOL_TIMEOUT_MS, SDK_MCP_TOOL_TIMEOUT_MS, type TimeoutClock } from '../src/mcp-bridge.ts'
 import { createCursorSdkRuntime } from '../src/sdk-runtime.ts'
 import { DEFAULT_IDLE_RELEASE_MS } from '../src/session-pool.ts'
 import { DEFAULT_CANCEL_DEADLINE_MS } from '../src/shim.ts'
@@ -3138,10 +3139,224 @@ describe('工具回交', () => {
     expect(recorded.images).toEqual([{ data: 'aaaa', mimeType: 'image/png' }])
   })
 
-  it('等待工具结果时 Cursor 压缩了上下文，交回结果后整段重建', async () => {
+  it.each(['pwsh', 'mcp_execute_tool'])('%s 由 DSH 执行，等待 90 秒后回到同一 SDK 运行', async name => {
+    const clock = manualClock()
+    const callbacks: SDKCustomTool[] = []
+    const outputs: unknown[] = []
+    const listings: string[][] = []
+    const endpoints: string[] = []
+    const cancel = vi.fn(async () => {})
+    const args = name === 'pwsh' ? { command: 'example' } : { name: 'mcp__sample__run', arguments: { wait: 90 } }
+    const parameters = { type: 'object', properties: { command: { type: 'string' } } }
+    const runtime = createCursorSdkRuntime(() => ({
+      Cursor: { models: { list: async () => [] } },
+      Agent: {
+        async create(options) {
+          const endpoint = options.mcpServers?.dsh?.url
+          if (!endpoint) throw new Error('缺少 MCP 地址')
+          endpoints.push(endpoint)
+          listings.push(await toolNames(endpoint))
+          return {
+            async send(_message, sendOptions?: SendOptions) {
+              const callback = sendOptions?.local?.customTools?.[`dsh__${name}`]
+              const read = sendOptions?.local?.customTools?.dsh__read
+              return {
+                async *stream() {
+                  if (callback !== undefined) {
+                    callbacks.push(callback)
+                    outputs.push(...await Promise.all([
+                      callback.execute(args, {}),
+                      read?.execute({ path: 'a.txt' }, {}),
+                    ]))
+                  }
+                  yield { type: 'assistant', message: { content: [{ type: 'text', text: '处理完成' }] } }
+                },
+                cancel,
+                async wait() { return { status: 'finished' } },
+              }
+            },
+            close() {},
+          }
+        },
+      },
+    }))
+    const shim = createCursorShim({
+      runtime, timeoutClock: clock, resolveApiKey: async () => 'crsr_example_key', contextTokens: () => 200_000,
+    })
+    opened.push(shim)
+    await shim.ready
+    const user = { role: 'user', content: '等待已批准的操作' }
+    const tools = [readTool, { type: 'function', function: { name, description: '示例工具', parameters } }]
+    const body = { stream: true, model: 'default', tools }
+    const first = await chat(shim, { ...body, messages: [user] })
+    expect(listings).toEqual([[]])
+    expect(callbacks[0]).toMatchObject({ description: '示例工具', inputSchema: parameters })
+    const batch = toolCalls(frames(first.body).filter(isRecord))
+    const [call, read] = batch
+    if (!call || !read) throw new Error('没有收到并行工具调用')
+    expect(call.function).toEqual({ name, arguments: JSON.stringify(args) })
+    expect(read.function).toEqual({ name: 'read', arguments: '{"path":"a.txt"}' })
+    clock.advance(90_000)
+    expect(cancel).not.toHaveBeenCalled()
+    expect(outputs).toEqual([])
+    const continued = await chat(shim, {
+      ...body,
+      messages: [user, { role: 'assistant', tool_calls: batch.map(item => ({ ...item, type: 'function' })) },
+        { role: 'tool', tool_call_id: call.id, content: '外部操作结果', is_error: true },
+        { role: 'tool', tool_call_id: read.id, content: '读取结果' }],
+    })
+    expect(textOf(frames(continued.body))).toBe('处理完成')
+    expect(outputs).toEqual([
+      { content: [{ type: 'text', text: '外部操作结果' }], isError: true },
+      { content: [{ type: 'text', text: '读取结果' }], isError: false },
+    ])
+    expect(callbacks).toHaveLength(1)
+    await expect(callbacks[0]?.execute(args, {})).resolves.toMatchObject({ isError: true })
+    expect(await toolNames(endpoints[0] ?? '')).toEqual([])
+  })
+
+  it.skipIf(process.env.DSH_TEST_HOST_ROOT === undefined).each([false, true])(
+    '实装 DSH 经进程内回调等待审批超过 60 秒，主动停止 %s', async stop => {
+      const clock = manualClock()
+      const fixture = createSdkCallFixture([[
+        { kind: 'callback', name: 'dsh__pwsh' },
+        { kind: 'message', message: {
+          type: 'assistant', agent_id: 'offline-agent', run_id: 'offline-run',
+          message: { role: 'assistant', content: [{ type: 'text', text: '已通过审批' }] },
+        } },
+      ]])
+      const shim = createCursorShim({
+        runtime: createCursorSdkRuntime(fixture.load), timeoutClock: clock,
+        resolveApiKey: async () => 'crsr_example_key', contextTokens: () => 200_000,
+      })
+      opened.push(shim)
+      await shim.ready
+      const adapter = createCursorAdapter({ shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000 }] })
+      const host = await openDshStopHost(adapter, { ...readTool.function, name: 'pwsh' })
+      try {
+        const deadline = AbortSignal.timeout(10_000)
+        const id = brandString<Branded<'SessionId'>>('test-callback')
+        const pending = await withAbortSignal(deadline, () => host.start(id, '等待审批'))
+        await withAbortSignal(deadline, () => pending.requested)
+        clock.advance(90_000)
+        expect(fixture.cancelCount).toBe(0)
+        expect(fixture.replies).toEqual([])
+        if (stop) pending.agent.cancel({ kind: 'user' }, { keepInbox: true })
+        pending.approve()
+        await withAbortSignal(deadline, () => pending.agent.whenIdle())
+        const events = pending.agent.session.snapshotEvents()
+        expect(events.filter(event => event.type === 'tool/call')).toHaveLength(1)
+        expect(fixture.sendCount).toBe(1)
+        expect(fixture.cancelCount).toBe(stop ? 1 : 0)
+        expect(fixture.replies).toEqual([{
+          content: [{ type: 'text', text: stop ? 'cancelled' : `approved ${id}` }], isError: stop,
+        }])
+        expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: stop ? 'aborted' : 'completed' } } })
+        expect(JSON.stringify(events).includes('已通过审批')).toBe(!stop)
+      } finally {
+        await host.close()
+      }
+    },
+  )
+
+  it.each([true, false])('按需执行入口仅在调用超时时附加核对后台任务的提示，工具失败 %s', async isError => {
+    const bridge = createMcpBridge({ batchWindowMs: 1 })
+    await bridge.ready
+    try {
+      const run = bridge.openRun([{ name: 'mcp_execute_tool' }])
+      const [callback] = run.bindLocalTools()
+      if (!callback) throw new Error('缺少按需执行入口')
+      const args = { name: 'mcp__sample__run', arguments: { wait: 180 } }
+      const result = callback.execute(args)
+      const [call] = await run.nextBatch() ?? []
+      if (!call) throw new Error('未派发工具')
+      expect(call.argumentsJson).toBe(JSON.stringify(args))
+      const message = { type: 'text' as const, text: 'Error: stdio tools/call timeout after 60000ms' }
+      run.settle(call.id, { isError, parts: [message] })
+      const output = await result
+      expect(output.isError).toBe(isError)
+      expect(output.parts[0]).toEqual(message)
+      expect(output.parts).toHaveLength(isError ? 2 : 1)
+      if (isError) expect(output.parts[1]).toMatchObject({ text: expect.stringContaining('may still be running') })
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  it.each([false, true])('更新工具清单只撤销未交给宿主的过期调用，已进入缓冲 %s', async buffered => {
+    const bridge = createMcpBridge({ batchWindowMs: 1 })
+    await bridge.ready
+    try {
+      const run = bridge.openRun([{ name: 'pwsh' }, { name: 'read' }, { name: 'status' }])
+      const [shell, read, status] = run.bindLocalTools()
+      if (!shell || !read || !status) throw new Error('缺少回调')
+      const pending = shell.execute({ command: 'example' })
+      const issued = await run.nextBatch()
+      if (!issued?.[0]) throw new Error('未收到工具调用')
+      run.markIssued(issued)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const stale = read.execute({ path: 'old.txt' })
+      if (buffered) await vi.advanceTimersByTimeAsync(1)
+      run.replaceTools([{ name: 'read', parameters: { type: 'object', required: ['newField'] } }, { name: 'status' }])
+      const valid = status.execute({})
+      await vi.advanceTimersByTimeAsync(1)
+      const next = await run.nextBatch()
+      expect(next?.map(call => call.name)).toEqual(['status'])
+      if (!next?.[0]) throw new Error('未收到仍有效的调用')
+      run.markIssued(next)
+      expect(run.settle(issued[0].id, { parts: [{ type: 'text', text: 'done' }], isError: false })).toBe(true)
+      expect(run.settle(next[0].id, { parts: [], isError: false })).toBe(true)
+      await expect(stale).resolves.toMatchObject({ isError: true })
+      await expect(pending).resolves.toMatchObject({ isError: false })
+      await expect(valid).resolves.toMatchObject({ isError: false })
+    } finally {
+      vi.useRealTimers()
+      await bridge.close()
+    }
+  })
+
+  it('进程内回调在撤销、空闲和换轮后失效，超出等待上限只通知一次', async () => {
+    const clock = manualClock()
+    const bridge = createMcpBridge({ timeoutClock: clock, batchWindowMs: 1 })
+    await bridge.ready
+    try {
+      const tools = [{ name: 'pwsh' }, { name: 'read' }]
+      const run = bridge.openRun(tools)
+      const [command, read] = run.bindLocalTools()
+      if (!command || !read) throw new Error('缺少本轮回调')
+      const timedOut = vi.fn()
+      run.whenTimedOut(timedOut)
+      run.replaceTools([{ name: 'pwsh' }, { name: 'read', description: 'changed' }])
+      await expect(read.execute({})).resolves.toMatchObject({ isError: true })
+      expect(await toolNames(run.url)).toEqual(['dsh__read'])
+      expect(run.park()).toBe(true)
+      expect(await toolNames(run.url)).toEqual([])
+      run.replaceTools(tools)
+      const [current] = run.bindLocalTools()
+      if (!current) throw new Error('缺少新回调')
+      await expect(command.execute({})).resolves.toMatchObject({ isError: true })
+      await expect(current.execute({ large: 'x'.repeat(1024 * 1024) })).resolves.toMatchObject({ isError: true })
+      const result = current.execute({ command: 'example' })
+      const batch = await run.nextBatch()
+      if (batch?.length !== 1 || batch[0] === undefined) throw new Error('未收到本轮调用')
+      run.markIssued(batch)
+      clock.advance(LOCAL_TOOL_TIMEOUT_MS - 1)
+      expect(timedOut).not.toHaveBeenCalled()
+      clock.advance(1)
+      expect(timedOut).toHaveBeenCalledExactlyOnceWith([batch[0].id])
+      await expect(result).resolves.toMatchObject({ isError: true })
+      expect(run.settle(batch[0].id, { parts: [], isError: false })).toBe(false)
+      await expect(current.execute({})).resolves.toMatchObject({ isError: true })
+      expect(await toolListStatus(run.url)).toBe(404)
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  it.each([false, true])('等待工具时 Cursor 已压缩，只有降级裁剪才重建，fallback %s', async fallback => {
     const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [] }
     const shim = await openShim(recorded, [
-      { calls: [{ name: 'read', arguments: { path: 'notes.txt' } }], summaryWhilePending: true, text: 'should-not-continue' },
+      { calls: [{ name: 'read', arguments: { path: 'notes.txt' } }], summaryWhilePending: true, fallback, text: 'continued' },
       { text: 'rebuilt' },
     ])
     opened.push(shim)
@@ -3163,9 +3378,15 @@ describe('工具回交', () => {
         { role: 'tool', tool_call_id: call.id, content: 'NOTES_BODY' },
       ],
     })
-    expect(textOf(frames(second.body))).toBe('rebuilt')
-    expect(recorded.created).toBe(2)
-    expect(recorded.prompts[1]).toContain('NOTES_BODY')
+    expect(textOf(frames(second.body))).toBe(fallback ? 'rebuilt' : 'continued')
+    expect(recorded.created).toBe(fallback ? 2 : 1)
+    if (fallback) {
+      expect(recorded.prompts[1]).toContain('NOTES_BODY')
+    } else {
+      expect(recorded.lastResult?.content).toEqual([{ type: 'text', text: 'NOTES_BODY' }])
+      expect(recorded.cancels).toBe(0)
+      expect(recorded.closed).toBe(1)
+    }
   })
 
   it('参数或图片校验失败时，不结算也不取消还在等待的工具调用', async () => {
@@ -3299,6 +3520,7 @@ interface PlanStep extends PlannedToolBatch {
   waitError?: { status: number, name?: string, message?: string }
   /** 工具已经交回、结果还没到时，流里再发出压缩摘要。 */
   summaryWhilePending?: boolean
+  fallback?: boolean
 }
 
 function openShim(
@@ -3412,7 +3634,9 @@ function plannedRuntime(recorded: Recorded, steps: readonly PlanStep[]): CursorC
                 await new Promise<void>(resolve => {
                   recorded.releaseSummary = resolve
                 })
+                yield { type: 'status', status: 'RUNNING' }
                 yield { type: 'summary' }
+                if (step.fallback) yield { type: 'summary', fallback: true }
                 await pendingResults
                 if (step.text !== undefined && step.text !== '') yield { type: 'assistant', text: step.text }
                 return

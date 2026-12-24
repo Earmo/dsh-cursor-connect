@@ -5,8 +5,7 @@
  * 这样命令行入口的依赖图里不会出现包名导入。
  *
  * 本地 agent 固定只开放 MCP 工具、不加载设置来源。工作目录在插件数据目录下新建，用完就删。
- * 不传 systemPrompt。工单 09 才会复用会话。
- * 调用方传来回环 MCP 时才登记；工具始终只有 mcp，原生读写和 shell 不可用。
+ * 不传 systemPrompt。HTTP MCP 与本次 send 的进程内回调都只转交给 DSH，原生读写与 shell 不可用。
  *
  * @module dsh-cursor-connect/sdk-runtime
  */
@@ -16,10 +15,12 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
 import type { CursorBrowserLoginRuntime } from './auth.ts'
+import type { BridgeCallbackTool } from './mcp-bridge.ts'
 import { CURSOR_LOGIN_BACKEND, isBrowserCredential } from './auth-store.ts'
 import { resolveDshHome } from './credentials.ts'
 import type {
   CursorChatRuntime,
+
   CursorListedModel,
   CursorLocalAgent,
   CursorModelParameter,
@@ -34,6 +35,9 @@ import type {
 import { hasUnsupportedLocalImage } from './chat-runtime.ts'
 import type { CursorSdkRuntime } from './probe.ts'
 
+type SDKCustomTool = import('@cursor/sdk').SDKCustomTool
+type SDKJsonValue = import('@cursor/sdk').SDKJsonValue
+type SendOptions = import('@cursor/sdk').SendOptions
 type SdkLogin = typeof import('@cursor/sdk').Cursor.auth.login
 type SdkCredentialStore = import('@cursor/sdk').SdkCredentialStore
 
@@ -65,7 +69,10 @@ interface SdkCreateOptions {
 }
 
 interface SdkAgent {
-  send(message: string | { text: string, images?: ReadonlyArray<{ data: string, mimeType: string }> }): Promise<SdkRun>
+  send(
+    message: string | { text: string, images?: ReadonlyArray<{ data: string, mimeType: string }> },
+    options?: SendOptions,
+  ): Promise<SdkRun>
   close(): void
 }
 
@@ -166,30 +173,113 @@ function modelVariants(value: unknown): readonly CursorModelVariant[] | undefine
   return variants
 }
 
-function numberField(value: unknown, name: string): number | undefined {
-  if (!isRecord(value)) return undefined
-  const field = value[name]
-  return typeof field === 'number' && Number.isFinite(field) ? field : undefined
+function tokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-function usageOf(value: unknown): CursorUsage | undefined {
-  const inputTokens = numberField(value, 'inputTokens')
-  const outputTokens = numberField(value, 'outputTokens')
-  const cacheReadTokens = numberField(value, 'cacheReadTokens')
-  const cacheWriteTokens = numberField(value, 'cacheWriteTokens')
-  const totalTokens = numberField(value, 'totalTokens')
-  if (inputTokens === undefined || outputTokens === undefined || cacheReadTokens === undefined
-    || cacheWriteTokens === undefined || totalTokens === undefined) {
-    return undefined
-  }
+function usageOf(value: unknown, source: 'summary' | 'delta' = 'summary'): CursorUsage | undefined {
+  if (!isRecord(value)) return undefined
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens } = value
+  if (!tokenCount(inputTokens) || !tokenCount(outputTokens) || !tokenCount(cacheReadTokens)
+    || !tokenCount(cacheWriteTokens) || cacheReadTokens > inputTokens) return undefined
+  // 增量事件省略总量。缓存包含在输入中，读写可能重叠。推理包含在输出中。
+  const totalTokens = source === 'delta' ? inputTokens + outputTokens : value.totalTokens
+  if (!tokenCount(totalTokens) || !tokenCount(inputTokens + outputTokens)) return undefined
   const usage: CursorUsage = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens }
-  const reasoningTokens = numberField(value, 'reasoningTokens')
-  // SDK 将推理量定义为输出 token 的子集。
-  if (reasoningTokens !== undefined && Number.isSafeInteger(reasoningTokens)
-    && reasoningTokens >= 0 && reasoningTokens <= outputTokens) {
-    usage.reasoningTokens = reasoningTokens
-  }
+  if (tokenCount(reasoningTokens) && reasoningTokens <= outputTokens) usage.reasoningTokens = reasoningTokens
   return usage
+}
+
+/** 合并两个不重叠的样本。SDK 自行汇总时也会加上不完整的推理明细。 */
+function addUsage(previous: CursorUsage | undefined, next: CursorUsage, mode: 'complete' | 'sdk'): CursorUsage {
+  if (previous === undefined) return next
+  const totalTokens = previous.totalTokens + next.totalTokens
+  if (!Number.isSafeInteger(totalTokens)) return previous
+  const hasReasoning = mode === 'complete'
+    ? previous.reasoningTokens !== undefined && next.reasoningTokens !== undefined
+    : previous.reasoningTokens !== undefined || next.reasoningTokens !== undefined
+  return {
+    inputTokens: previous.inputTokens + next.inputTokens,
+    outputTokens: previous.outputTokens + next.outputTokens,
+    cacheReadTokens: previous.cacheReadTokens + next.cacheReadTokens,
+    cacheWriteTokens: previous.cacheWriteTokens + next.cacheWriteTokens,
+    totalTokens,
+    ...hasReasoning ? { reasoningTokens: (previous.reasoningTokens ?? 0) + (next.reasoningTokens ?? 0) } : {},
+  }
+}
+
+/** 每次 send 单独计数。工具等待期间可读取已完成调用，不推断 SDK 工具和 DSH 请求的对应关系。 */
+function modelCallMeter() {
+  let seen: Set<string> | undefined = new Set()
+  let total: CursorUsage | undefined
+  let sdkSum: CursorUsage | undefined
+  let settled: CursorUsage | undefined
+  let settledSdkSum: CursorUsage | undefined
+  // 一轮 send 可跨多个工具批次。只保留本段新调用的合计和最后一条有效明细。
+  let segmentInput = 0
+  let segmentOutput = 0
+  let latest: CursorUsage | undefined
+  const onDelta: NonNullable<SendOptions['onDelta']> = ({ update }) => {
+    if (seen === undefined) return
+    if (update.type === 'turn-ended') {
+      // SDK 以明确的整轮用量替换该轮逐次调用。后续轮次从此处继续计数。
+      const turn = usageOf(update.usage, 'delta')
+      if (turn !== undefined) {
+        const summary = addUsage(settled, turn, 'complete')
+        // 轮末可以省略推理明细。仅当逐次计数覆盖相同的输出时保留其明细。
+        if (summary.reasoningTokens === undefined && total?.reasoningTokens !== undefined
+          && summary.outputTokens === total.outputTokens) {
+          total = { ...summary, reasoningTokens: total.reasoningTokens }
+        } else {
+          total = summary
+        }
+        sdkSum = addUsage(settledSdkSum, turn, 'sdk')
+      }
+      settled = total
+      settledSdkSum = sdkSum
+      return
+    }
+    if (update.type !== 'model-call-completed') return
+    const { modelCallId } = update
+    if (typeof modelCallId !== 'string' || modelCallId.trim() === '') return
+    const call = usageOf(update.usage, 'delta')
+    if (call === undefined) return
+    sdkSum = addUsage(sdkSum, call, 'sdk')
+    if (seen.has(modelCallId)) return
+    seen.add(modelCallId)
+    total = addUsage(total, call, 'complete')
+    segmentInput += call.inputTokens
+    segmentOutput += call.outputTokens
+    latest = call
+  }
+  return {
+    onDelta,
+    snapshot: () => total,
+    takeLastCallUsage(inputTokens: number, outputTokens: number): Readonly<CursorUsage> | undefined {
+      // 若只收到部分回调或汇总有修订，就无法确认末次调用。单次调用沿用原有字段。
+      const sample = latest
+      const matches = segmentInput === inputTokens && segmentOutput === outputTokens
+      segmentInput = 0
+      segmentOutput = 0
+      latest = undefined
+      if (!matches || sample === undefined || sample.inputTokens === 0) return undefined
+      if (sample.inputTokens === inputTokens && sample.outputTokens === outputTokens) return undefined
+      return sample
+    },
+    stop() { seen = undefined },
+    finish(result: CursorRunResult): CursorRunResult {
+      // SDK 1.4.2 缺少整轮用量时，wait 会直接累加所有回调，包括重放和部分推理明细。
+      // 只有所有字段都吻合时才校正。额外的真实用量仍交给 shim 计算差值。
+      const { usage } = result
+      if (usage !== undefined && total !== undefined && sdkSum !== undefined
+        && usage.inputTokens === sdkSum.inputTokens && usage.outputTokens === sdkSum.outputTokens
+        && usage.cacheReadTokens === sdkSum.cacheReadTokens && usage.cacheWriteTokens === sdkSum.cacheWriteTokens
+        && usage.totalTokens === sdkSum.totalTokens && usage.reasoningTokens === sdkSum.reasoningTokens) {
+        return { ...result, usage: total }
+      }
+      return result
+    },
+  }
 }
 
 function assistantText(value: Record<string, unknown>): string {
@@ -222,8 +312,9 @@ export function toCursorStreamEvent(value: unknown): CursorStreamEvent | undefin
   }
   if (value.type === 'summary') {
     // error 且没有 fallback 时对话还在。running 还没写完，不能先当成已经压缩。
-    // completed，或 fallback 已经留下删减后的记录，之后都不能再复用。
-    if (value.status === 'completed' || value.fallback === true) return { type: 'summary' }
+    // 完整摘要仍可继续这次运行。降级裁剪时，模型可能已失去当前任务的部分上下文。
+    if (value.fallback === true) return { type: 'summary', fallback: true }
+    if (value.status === 'completed') return { type: 'summary' }
     return undefined
   }
   if (value.type === 'status' && typeof value.status === 'string') {
@@ -280,20 +371,51 @@ function sdkMessage(prompt: string | CursorPrompt): string | { text: string, ima
   return { text: prompt.text, images }
 }
 
+/** 每次发送单独注册。回调只把参数交给 DSH 并等待其结果，不在插件内运行工具。 */
+function localToolOptions(tools: readonly BridgeCallbackTool[]): SendOptions {
+  const customTools: Record<string, SDKCustomTool> = {}
+  for (const tool of tools) {
+    customTools[tool.name] = {
+      ...tool.description === undefined ? {} : { description: tool.description },
+      // 声明来自回环请求中 JSON.parse 后校验过的对象，嵌套属性均为 JSON 值。
+      inputSchema: tool.inputSchema as Record<string, SDKJsonValue>,
+      async execute(args) {
+        const result = await tool.execute(args)
+        return { content: [...result.parts], isError: result.isError }
+      },
+    }
+  }
+  return { local: { customTools } }
+}
+
 function wrapAgent(agent: SdkAgent, cwd: string): CursorLocalAgent {
   return {
-    async send(prompt) {
-      const run = await agent.send(sdkMessage(prompt))
+    async send(prompt, tools) {
+      const message = sdkMessage(prompt)
+      const meter = modelCallMeter()
+      const run = await agent.send(message, {
+        ...tools?.length ? localToolOptions(tools) : {},
+        onDelta: meter.onDelta,
+      })
       return {
+        modelUsage: meter.snapshot,
+        takeLastCallUsage: meter.takeLastCallUsage,
         async *stream() {
           for await (const event of run.stream()) {
             const mapped = toCursorStreamEvent(event)
             if (mapped !== undefined) yield mapped
           }
         },
-        cancel: () => run.cancel(),
+        cancel() {
+          meter.stop()
+          return run.cancel()
+        },
         async wait() {
-          return runResult(await run.wait())
+          try {
+            return meter.finish(runResult(await run.wait()))
+          } finally {
+            meter.stop()
+          }
         },
       }
     },
@@ -317,6 +439,7 @@ export function createCursorSdkRuntime(
   load: () => CursorSdkModule = loadCursorSdk,
 ): CursorSdkRuntime & CursorChatRuntime & CursorBrowserLoginRuntime {
   return {
+    supportsLocalTools: true,
     version: installedSdkVersion,
     async login({ signal, onLoginUrl }) {
       const sdk = load()

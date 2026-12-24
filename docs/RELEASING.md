@@ -18,16 +18,16 @@
 
 ## 二、版本状态记录
 
-**2026-12-23（Asia/Singapore，UTC+8）** 核对了 `1.2.1` 发布前的线上版本。后续状态以实际 Release、市场 PR 和交付记录为准。
+**2026-12-24（Asia/Singapore，UTC+8）** 核对了 `1.2.2` 发布前的线上版本。后续状态以实际 Release、市场 PR 和交付记录为准。
 
 | 位置 | 核对结果 |
 | --- | --- |
-| 公开 Release | [v1.2.0](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.2.0)，发布于 2026-12-14 14:37:11 +08:00 |
-| Release 对应提交 | `d7a629b6cc9f38cf175242b20c9d783f4926055b` |
-| fork `main` 市场条目 | `tarball` 指向 `v1.1.10`。`v1.2.0` 使用独立分支 `release-cursor-1-2-0` 提交 PR |
-| 公共市场条目 | `tarball` 指向 `v1.2.0` |
-| 上一版市场 PR | [#22937](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/22937)，`Earmo:release-cursor-1-2-0` → `awesome-dsh-plugin:main`，已于 2026-12-15 00:30:00 +08:00 合并 |
-| 发布前的本地版本 | `1.2.1-local.20261222`，核对时 `v1.2.1` 尚无远端标签、草稿或公开 Release |
+| 公开 Release | [v1.2.1](https://github.com/Earmo/dsh-cursor-connect/releases/tag/v1.2.1)，发布于 2026-12-23 09:12:59 +08:00 |
+| Release 对应提交 | `a3ec2a44e9d702f2324c6de6a9b1206bd2d36041` |
+| fork `main` 市场条目 | `tarball` 指向 `v1.1.10`。`v1.2.1` 使用独立分支 `release-cursor-1-2-1` 提交 PR |
+| 公共市场条目 | `tarball` 指向 `v1.2.1` |
+| 上一版市场 PR | [#25653](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/25653)，`Earmo:release-cursor-1-2-1` → `awesome-dsh-plugin:main`，已于 2026-12-24 00:31:26 +08:00 合并 |
+| 发布前的本地版本 | `1.2.2-local.20261224.2`，核对时 `v1.2.2` 尚无远端标签、草稿或公开 Release |
 
 公开 `v1.1.10` 的预构建包：
 

@@ -208,6 +208,28 @@ describe('重建 prompt', () => {
     expect(prompt.prompt).toContain('[Tool]\nread call-9\n(empty)')
   })
 
+  it('恢复长任务时只缩短过大的历史工具正文，保留任务、失败标记和本批并行结果', () => {
+    const past = Array.from({ length: 12 }, (_, index) => [
+      { role: 'assistant', tool_calls: [{ id: `old-${index}`, function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: `old-${index}`, is_error: index === 0, content: `开始${index}\n${'x'.repeat(38_000)}\n结束${index}` },
+    ]).flat()
+    const current = ['left', 'right'].map(id => ({ role: 'tool', tool_call_id: id, content: `${id}${'y'.repeat(30_000)}` }))
+    const rebuilt = rebuildTranscript([
+      { role: 'system', content: '系统规则' }, { role: 'user', content: '原任务' }, ...past,
+      { role: 'assistant', tool_calls: current.map(r => ({ id: r.tool_call_id, function: { name: 'read', arguments: '{}' } })) },
+      ...current,
+    ], 500_000)
+    expect(rebuilt.prompt.length).toBeLessThan(330_000)
+    expect(rebuilt.prompt).toContain('系统规则')
+    expect(rebuilt.prompt).toContain('原任务')
+    expect(rebuilt.prompt).toContain('old-0 failed\n开始0')
+    expect(rebuilt.prompt).toContain('结束0')
+    expect(rebuilt.prompt).toContain('[earlier tool output shortened]')
+    for (const tool of current) expect(rebuilt.prompt).toContain(tool.content)
+    expect(rebuilt.keptToolResults.slice(-2)).toEqual(current)
+    expect(past[1]?.content).toContain('x'.repeat(38_000))
+  })
+
   it('预算不够时丢掉最旧的一轮，留下最新文本', () => {
     const prompt = rebuildTranscript([
       { role: 'user', content: `OLD_MARKER_${'x'.repeat(200)}` },

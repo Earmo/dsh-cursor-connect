@@ -47,6 +47,7 @@ interface ApprovalHost extends Context {
   }
   tools: { register(tool: HostTool): void }
   approval: { request(request: ApprovalRequest): Promise<string> }
+  tokenMeter: { measure(session: HostSession): unknown }
   sessionProjections: {
     snapshot(session: HostSession, keys: readonly ('tokenUsage' | 'contextPressure' | 'sessionStats')[]): {
       values: { tokenUsage?: unknown, contextPressure?: unknown, sessionStats?: unknown }
@@ -64,6 +65,7 @@ interface HostMeter {
   tokenUsage(session: HostSession): unknown
   contextPressure(session: HostSession): unknown
   sessionStats(session: HostSession): unknown
+  measure(session: HostSession): unknown
   deriveTurnTokenUsage(events: readonly HostSessionEvent[]): unknown
 }
 
@@ -88,7 +90,7 @@ export function hasDshMetrics(options: { timeContext?: boolean } = {}): boolean 
 export async function openDshStopHost(
   adapter: LlmAdapter,
   tool: ToolSchema,
-  options: { tokenMeter?: boolean, timeContext?: boolean } = {},
+  options: { tokenMeter?: boolean, timeContext?: boolean, pauseAtCall?: number } = {},
 ): Promise<{
   start(sessionId: SessionId, prompt: string): Promise<ApprovalSession>
   meter?: HostMeter
@@ -106,6 +108,7 @@ export async function openDshStopHost(
   const approvals = new Map<SessionId, {
     requested: PromiseWithResolvers<ToolCallId>
     answer: PromiseWithResolvers<ApprovalAnswer>
+    calls: number
   }>()
   let meter: HostMeter | undefined
   try {
@@ -128,6 +131,7 @@ export async function openDshStopHost(
         tokenUsage: session => ctx.sessionProjections.snapshot(session, ['tokenUsage']).values.tokenUsage,
         contextPressure: session => ctx.sessionProjections.snapshot(session, ['contextPressure']).values.contextPressure,
         sessionStats: session => ctx.sessionProjections.snapshot(session, ['sessionStats']).values.sessionStats,
+        measure: session => ctx.tokenMeter.measure(session),
         deriveTurnTokenUsage: events => deriveTurnTokenUsage(events),
       }
     }
@@ -141,6 +145,7 @@ export async function openDshStopHost(
     onApproval.call(ctx, 'approval/request', async (request) => {
       const approval = approvals.get(request.agent.id)
       if (approval === undefined) return 'rejected'
+      if (++approval.calls < (options.pauseAtCall ?? 1)) return 'allowed-once'
       approval.requested.resolve(request.callId)
       return approval.answer.promise
     })
@@ -162,7 +167,7 @@ export async function openDshStopHost(
     async start(sessionId, prompt): Promise<ApprovalSession> {
       const requested = Promise.withResolvers<ToolCallId>()
       const answer = Promise.withResolvers<ApprovalAnswer>()
-      approvals.set(sessionId, { requested, answer })
+      approvals.set(sessionId, { requested, answer, calls: 0 })
       const { agent } = await ctx.agents.create({ sessionId, agentOptions: { provider: 'cursor', model: 'default' } })
       agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
       return { agent, requested: requested.promise, approve: () => answer.resolve('allowed-once') }

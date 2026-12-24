@@ -31,6 +31,7 @@ import type { CatalogModel } from './catalog.ts'
 import { maxOutputTokens } from './catalog.ts'
 import { classifyCursorChatFailure } from './chat-error.ts'
 import type { CursorModelSelection } from './chat-runtime.ts'
+import { DSH_TOOL_PREFIX } from './mcp-bridge.ts'
 import { CURSOR_ADAPTER_REQUEST_HEADER, type CursorAdapterModelSnapshot, type CursorShim } from './shim.ts'
 import { CURSOR_PLUGIN_ID } from './status-paths.ts'
 import { dataUrlImage, TOOL_RESULT_IMAGE_NOTE } from './transcript.ts'
@@ -200,7 +201,7 @@ class CursorPiAiAdapter extends PiAiAdapter {
     const models = this.captureModels()
     const model = models.model(options.provider, options.model)
     const snapshot = modelSnapshot(model, models.selection)
-    const request = withDefaultThinking(options, model?.defaultThinkingLevel)
+    const request = cursorRequest(options, model?.defaultThinkingLevel)
     return this.streamWithRequest(super.stream(deduplicateToolResultBatches(request)), request, models, snapshot)
   }
 
@@ -224,7 +225,7 @@ class CursorPiAiAdapter extends PiAiAdapter {
       ...prepared,
       model: resolved,
       stream: options => {
-        const request = withDefaultThinking(options, defaultEffort)
+        const request = cursorRequest(options, defaultEffort)
         return this.streamWithRequest(prepared.stream(deduplicateToolResultBatches(request)), request, models, snapshot)
       },
     }
@@ -269,13 +270,16 @@ class CursorPiAiAdapter extends PiAiAdapter {
           // 缺少 SDK 样本时忽略 pi-ai 生成的零值。缓存读取已包括在输入里。
           const usage = capture.usage
           if (usage === undefined) continue
-          const cacheReadTokens = usage.prompt_tokens_details.cached_tokens
-          const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens
+          // DSH 按输入和输出分项判断窗口与压缩，回合详情另读 totalTokens。
+          // 多次调用合并时，所有分项须来自同一次调用，缺失的明细不能用汇总值代替。
+          const last = capture.lastCallUsage
+          const cacheReadTokens = last?.cacheReadTokens ?? usage.prompt_tokens_details.cached_tokens
+          const reasoningTokens = last === undefined ? usage.completion_tokens_details?.reasoning_tokens : last.reasoningTokens
           yield {
             type: 'usage',
             usage: {
-              inputTokens: usage.prompt_tokens - cacheReadTokens,
-              outputTokens: usage.completion_tokens,
+              inputTokens: (last?.inputTokens ?? usage.prompt_tokens) - cacheReadTokens,
+              outputTokens: last?.outputTokens ?? usage.completion_tokens,
               totalTokens: usage.total_tokens,
               ...cacheReadTokens > 0 ? { cacheReadTokens } : {},
               ...reasoningTokens === undefined ? {} : { reasoningTokens },
@@ -306,10 +310,48 @@ function modelSnapshot(
   }
 }
 
-/** 会话手动档位始终优先，直接调用适配器也使用相同的模型默认值。 */
-function withDefaultThinking(options: GenerateOptions, defaultLevel: string | undefined): GenerateOptions {
-  if (options.reasoningEffort !== undefined || defaultLevel === undefined) return options
-  return { ...options, reasoningEffort: ReasoningEffortId(defaultLevel) }
+/** 两个调用入口都按本轮清单提供工具，思考档位优先采用会话手动选择。 */
+function cursorRequest(options: GenerateOptions, defaultLevel: string | undefined): GenerateOptions {
+  const request = withoutDeferredTools(options)
+  if (request.reasoningEffort !== undefined || defaultLevel === undefined) return request
+  return { ...request, reasoningEffort: ReasoningEffortId(defaultLevel) }
+}
+
+/**
+ * 路由未声明 toolUpdate 时，DSH 0.3 会移除 deferLoading 标记。
+ * 历史仅用于找回每个工具最近的标记，是否仍在本轮、参数与排列顺序都以当前清单为准。
+ */
+function withoutDeferredTools(options: GenerateOptions): GenerateOptions {
+  const { tools, toolHistory } = options
+  if (tools === undefined || tools.length === 0) return options
+  const deferred = new Map(toolHistory?.tools.map(tool => [tool.name, tool.deferLoading]))
+  for (const update of toolHistory?.updates ?? []) {
+    for (const tool of update.additions) {
+      deferred.set(tool.name, tool.deferLoading)
+    }
+  }
+  let hasDeferredMcp = false
+  const visible = tools.filter(tool => {
+    if (tool.deferLoading !== true && deferred.get(tool.name) !== true) return true
+    if (tool.name.startsWith('mcp__')) {
+      hasDeferredMcp = true
+    }
+    return false
+  })
+  if (visible.length === tools.length) return options
+  const index = visible.findIndex(tool => tool.name === 'mcp_execute_tool')
+  const execute = visible[index]
+  if (hasDeferredMcp && execute !== undefined) {
+    const discovery = ['mcp_search_tools', 'mcp_describe_tool']
+      .filter(name => visible.some(tool => tool.name === name))
+      .map(name => `${DSH_TOOL_PREFIX}${name}`)
+    const first = discovery.length === 0 ? '' : `Use ${discovery.join(' then ')} first. `
+    const hint = `${first}Pass the exact mcp__<server>__<tool> name and matching arguments here. `
+      + 'For long tasks, prefer a short wait if supported, then poll the returned job ID. '
+      + 'Do not restart a job just because a call timed out.'
+    visible[index] = { ...execute, description: `${execute.description}\n${hint}` }
+  }
+  return { ...options, tools: visible }
 }
 
 // 这些来源由 DSH 的消息生产者声明。pi-ai 序列化以后只剩 user 角色，无法再区分用户输入。

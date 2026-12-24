@@ -10,8 +10,8 @@
  * 下一请求按 tool_call_id 结算后继续输出。对不上的结果忽略。
  * 结算前要核对旧历史前缀、交回的助手正文和工具参数。历史开头或中间插入消息时整段重建。
  * 适配器写回的工具图片仍算这一轮的结果，不当成新的用户消息。
- * 挂起期间流里如果出现压缩摘要，下一请求不再续接。
- * 挂起接近 60 秒或 MCP 断连时取消这一轮，工具结果到达后用完整对话重建。
+ * 正常压缩允许同一次运行接回结果。降级裁剪、HTTP 超时或断连时按当前历史重建。
+ * 长工具使用 SDK 进程内回调，仅负责挂起和回传，所有工具仍由 DSH 审批和执行。
  * 多轮对话按上下文指纹复用同一个 agent，只发送新增的用户消息。
  * 系统提示词、历史或分支摘要变了就整段重建。Cursor 压缩完成后这条 agent 不再复用。
  * 认证失败先重建一次再报 Key 无效。
@@ -57,11 +57,13 @@ interface AdapterRequest {
   readonly model: CursorAdapterModelSnapshot | undefined
   readonly reminders: readonly string[]
   usage: ChatChunk['usage']
+  lastCallUsage: Readonly<CursorUsage> | undefined
 }
 
 export interface CursorAdapterRequestCapture {
   readonly requestId: string
   readonly usage: ChatChunk['usage']
+  readonly lastCallUsage?: Readonly<CursorUsage> | undefined
   dispose(): void
 }
 
@@ -107,7 +109,7 @@ export interface CursorShimOptions {
   requestBodyLimit?: number
   /** 并行工具调用合成一批前等待的毫秒数。缺省 40。 */
   toolBatchWindowMs?: number
-  /** 挂起调用主动取消前的等待。缺省比 SDK 的 60 秒早 5 秒。 */
+  /** HTTP 工具挂起上限。进程内回调使用单独的上限。 */
   pendingTimeoutMs?: number
   /** 挂起调用的计时器。缺省使用全局定时器，不替换它。 */
   timeoutClock?: TimeoutClock
@@ -295,6 +297,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       model,
       reminders,
       usage: undefined,
+      lastCallUsage: undefined,
     }
     if (!closeRequested) {
       adapterRequests.set(requestId, captured)
@@ -302,6 +305,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     return {
       requestId,
       get usage() { return captured.usage },
+      get lastCallUsage() { return captured.lastCallUsage },
       dispose() { adapterRequests.delete(requestId) },
     }
   }
@@ -425,7 +429,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     const readImages = latestUserImages(toolContext)
     const images = readImages.images
     const contextTokens = snapshot?.contextTokens ?? options.contextTokens(modelId)
-    const rebuilt = rebuildTranscript(toolContext, contextTokens, reminders)
+    // 已匹配的工具续答不需要转写整段历史，只有决定重建时才承担这项开销。
+    const rebuilt = matched === undefined ? rebuildTranscript(toolContext, contextTokens, reminders) : undefined
     if (readImages.invalid) {
       writeJson(res, 400, { error: { message: 'image could not be read', code: 'invalid_request_error' } })
       return
@@ -438,7 +443,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       writeJson(res, 400, { error: { message: 'url images are not supported', code: 'invalid_request_error' } })
       return
     }
-    if (rebuilt.prompt === '' && images.length === 0) {
+    if (rebuilt?.prompt === '' && images.length === 0) {
       writeJson(res, 400, { error: { message: 'messages is required', code: 'invalid_request_error' } })
       return
     }
@@ -461,7 +466,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       : owned.modelId !== modelId ? 'model-changed'
         : owned.apiKey !== apiKey ? 'identity-changed'
           : owned.selectionKey !== selectionKey ? 'model-selection-changed'
-            : owned.compacted ? 'cursor-compacted'
+            : owned.compaction === 'trimmed' ? 'cursor-compacted'
               : userFollowsToolResult(toolContext) ? 'user-after-tool-result'
                 : continuationMismatchReason(
                   owned.pendingFingerprint ?? owned.fingerprint,
@@ -512,7 +517,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     const history = claim.kind === 'claimed'
       ? filterRecoveryResults(toolContext, trailingMessages, claim.keptResultIds)
       : toolContext
-    const transcript = history === toolContext ? rebuilt : rebuildTranscript(history, contextTokens, reminders)
+    const transcript = history === toolContext && rebuilt !== undefined ? rebuilt : rebuildTranscript(history, contextTokens, reminders)
     const promptImages = supportsImages
       ? [...images, ...continuationToolImages(toolContext, new Set(transcript.keptToolResults))]
       : images
@@ -609,6 +614,10 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
 
   function parkSession(session: LiveRun): void {
     releaseHostStop(session)
+    if (!session.toolRun.park()) {
+      void abandon(session, false)
+      return
+    }
     if (session.pendingFingerprint !== undefined) {
       session.fingerprint = session.pendingFingerprint
     }
@@ -768,6 +777,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       return 'done'
     }
     const toolRun = bridge.openRun(tools)
+    // SDK 创建 agent 时就可能列出 HTTP 工具。提前分配通道，防止同名工具出现两次。
+    const localTools = options.runtime.supportsLocalTools ? toolRun.bindLocalTools() : undefined
     const gate = trackStart(res, toolRun)
     const mcpUrl = toolRun.url
     let agent: CursorLocalAgent | undefined
@@ -797,7 +808,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         endChatResponse(res)
         return 'done'
       }
-      run = await agent.send(images.length > 0 ? { text: prompt, images } : prompt)
+      run = await agent.send(images.length > 0 ? { text: prompt, images } : prompt, localTools)
       if (clientGone || gate.stopped || !canContinueChat(res, signal)) {
         toolRun.cancel()
         await sharedCancel(run)
@@ -836,8 +847,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         sessionId,
         issuedCalls: [],
         hostStop: undefined,
-        compacted: false,
-        summaryWatch: undefined,
+        compaction: 'none',
       }
       toolRun.whenTimedOut((ids) => {
         rememberRebuild(session, ids)
@@ -927,7 +937,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     res.on('close', onClose)
     res.req.on('aborted', onClose)
     try {
-      const run = await session.agent.send(images.length > 0 ? { text: prompt, images } : prompt)
+      const localTools = options.runtime.supportsLocalTools ? session.toolRun.bindLocalTools() : undefined
+      const run = await session.agent.send(images.length > 0 ? { text: prompt, images } : prompt, localTools)
       if (clientGone || gate.stopped || !canContinueChat(res, signal)) {
         await sharedCancel(run)
         if (!session.agentClosed) await abandon(session, true)
@@ -1018,7 +1029,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         session.incrementalSends += 1
         session.isIncrementalSend = false
       }
-      if (session.compacted) {
+      if (session.compaction !== 'none') {
         void abandon(session, false).catch(() => {
           // 压缩后的 agent 不能再复用。响应已经写完，关闭失败留在卸载时收口。
         })
@@ -1060,12 +1071,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     let sawRole = false
     while (!isGone()) {
       session.pendingBatch ??= observeRejection(session.toolRun.nextBatch())
-      session.pendingStream ??= observeRejection(session.iterator.next().then(step => {
-        if (!session.closed && !step.done && step.value.type === 'usage') {
-          observeUsage(session.usage, step.value.usage)
-        }
-        return step
-      }))
+      session.pendingStream ??= observeRejection(nextStreamOutput(session))
       const winner = await Promise.race([
         session.pendingBatch.then(batch => ({ kind: 'batch' as const, batch })),
         session.pendingStream.then(step => ({ kind: 'stream' as const, step })),
@@ -1081,12 +1087,12 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
           name: call.name,
           arguments: call.argumentsJson,
         }))
-        watchPendingSummary(session)
         session.started = true
         sawRole = true
         // 正常结束这段 SSE。回合仍在等待 DSH 工具，本轮的停止监听继续有效。
         session.handingOff = true
-        writeUsageChunk(res, finishChunk(id, created, modelId, 'tool_calls', takeUnreportedUsage(session.usage)))
+        const usage = takeUnreportedUsage(session, adapterRequestFor(res.req))
+        writeUsageChunk(res, finishChunk(id, created, modelId, 'tool_calls', usage))
         writeDone(res)
         session.attached = undefined
         return { kind: 'tools', id, created }
@@ -1124,8 +1130,6 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         writeChunk(res, deltaChunk(id, created, modelId, { content: event.text }, sawRole))
         session.started = true
         sawRole = true
-      } else if (event.type === 'summary') {
-        session.compacted = true
       } else if (event.type === 'status' && event.status.toLowerCase() === 'error') {
         session.failure = classifyCursorChatFailure({ message: event.message ?? '' })
       }
@@ -1142,10 +1146,10 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
   ): void {
     const failure = session.failure
     const reason = failure === undefined ? 'stop' : wireFinishReason(failure)
-    const final = finishChunk(id, created, modelId, reason, takeUnreportedUsage(session.usage))
+    const captured = adapterRequestFor(res.req)
+    const final = finishChunk(id, created, modelId, reason, takeUnreportedUsage(session, captured))
     if (failure !== undefined && !session.started) {
       // 首字节前发生的错误没有 SSE 结束帧，但 SDK 仍可能报告实际用量。
-      const captured = adapterRequestFor(res.req)
       if (captured !== undefined) captured.usage = final.usage
       writeJson(res, failure.status, cursorChatFailureBody(failure))
       return
@@ -1372,9 +1376,7 @@ interface LiveRun {
   issuedCalls: IssuedToolCall[]
   hostStop: { signal: AbortSignal, callIds: Set<string>, listener: Disposable } | undefined
   /** Cursor 已压缩上下文，不能再按完整历史做增量。 */
-  compacted: boolean
-  /** 已经挂上压缩观察的那次流读取，避免重复登记。 */
-  summaryWatch: Promise<IteratorResult<CursorStreamEvent>> | undefined
+  compaction: 'none' | 'summarized' | 'trimmed'
 }
 
 interface RunUsage {
@@ -1424,16 +1426,28 @@ interface ToolResultInput {
   isError: boolean
 }
 
-/** 挂起期间流里若已写出压缩摘要，下一请求就不能再续接这条 agent。 */
-function watchPendingSummary(session: LiveRun): void {
-  const pending = session.pendingStream
-  if (pending === undefined || session.summaryWatch === pending) return
-  session.summaryWatch = pending
-  void pending.then(step => {
-    if (!step.done && step.value.type === 'summary') session.compacted = true
-  }).catch(() => {
-    // 流失败留给正在读的那一轮处理。这里只观察压缩。
-  })
+/**
+ * 工具挂起期间也依次处理状态、用量与摘要，直到有需要发送的内容。
+ * 保留第一条可见输出给下一段 SSE，避免用量或状态事件挡住后面的降级裁剪通知。
+ */
+async function nextStreamOutput(session: LiveRun): Promise<IteratorResult<CursorStreamEvent>> {
+  while (!session.closed) {
+    const step = await session.iterator.next()
+    if (session.closed || step.done) return step
+    const event = step.value
+    if (event.type === 'usage') {
+      observeUsage(session.usage, event.usage)
+    } else if (event.type === 'summary') {
+      if (event.fallback) {
+        session.compaction = 'trimmed'
+      } else if (session.compaction === 'none') {
+        session.compaction = 'summarized'
+      }
+    } else if (event.type !== 'status' || event.status.toLowerCase() === 'error') {
+      return step
+    }
+  }
+  return { done: true, value: undefined }
 }
 
 function observeRejection<T>(promise: Promise<T>): Promise<T> {
@@ -1650,13 +1664,19 @@ function observeUsage(usage: RunUsage, next: ReportableUsage): void {
 }
 
 /** 结束当前响应。输入、输出、缓存记录已发送量，推理差值使用对应输出位置的已知总数。 */
-function takeUnreportedUsage(usage: RunUsage): ReportableUsage | undefined {
+function takeUnreportedUsage({ run, usage }: LiveRun, capture: AdapterRequest | undefined): ReportableUsage | undefined {
+  // 工具回调可能在等待 DSH，不能依赖下一条流消息，也不能在这里等待 run 结束。
+  const modelUsage = run.modelUsage?.()
+  if (modelUsage !== undefined) observeUsage(usage, modelUsage)
   const { observed, reported, reasoningOutputSinceReport } = usage
   if (observed === undefined) return undefined
   delete usage.reasoningOutputSinceReport
 
   const inputTokens = observed.inputTokens - (reported?.inputTokens ?? 0)
   const outputTokens = observed.outputTokens - (reported?.outputTokens ?? 0)
+  // 每次回交都结束这一段，包括直连 SSE。窗口样本只经进程内请求传给 DSH。
+  const lastCallUsage = run.takeLastCallUsage?.(inputTokens, outputTokens)
+  if (capture !== undefined) capture.lastCallUsage = lastCallUsage
   const reportedCache = reported?.cacheReadTokens ?? 0
   // 缓存是输入的明细；迟到的部分等有新增输入再报告。
   const cacheReadTokens = Math.min(inputTokens, observed.cacheReadTokens - reportedCache)

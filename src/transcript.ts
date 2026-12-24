@@ -14,6 +14,10 @@ import { DEFAULT_CONTEXT_TOKENS } from './catalog.ts'
 import type { CursorPromptImage } from './chat-runtime.ts'
 
 const TRIM_MARK = '[earlier context trimmed]'
+const SHORTENED_TOOL_MARK = '\n[earlier tool output shortened]\n'
+// 旧工具输出只是重建时的一部分。保留空间给用户任务、最新结果和 SDK 自身的工具发现。
+const HISTORICAL_TOOL_TOKENS = 64_000
+const MIN_EXCERPT_CHARS = 2048
 
 /** 更早的图片不发给模型时，转写里留下的说明。 */
 export const IMAGE_OMITTED_FROM_TRANSCRIPT = '[image omitted from transcript]'
@@ -442,6 +446,25 @@ function dropOldest(text: string): string {
   return text.slice(amount)
 }
 
+/** 只缩短过大的旧日志，保留开头、结尾、工具编号及失败状态。按消息对象区分同编号的多条结果。 */
+function shortenToolHistory(turns: readonly Turn[], messages: readonly TranscriptMessage[], budget: number): void {
+  const current = new Set(continuationToolMessages(messages))
+  const older = turns.filter(turn => turn.toolResult !== undefined && !current.has(turn.toolResult))
+  const allowance = Math.min(HISTORICAL_TOOL_TOKENS, Math.floor(budget / 3)) * 4
+  let excess = older.reduce((size, turn) => size + turn.text.length, 0) - allowance
+  for (const turn of older) {
+    if (excess <= 0) break
+    const split = turn.text.indexOf('\n') + 1
+    const body = turn.text.slice(split)
+    const keep = Math.max(MIN_EXCERPT_CHARS, body.length - excess - SHORTENED_TOOL_MARK.length)
+    const saved = body.length - keep - SHORTENED_TOOL_MARK.length
+    if (saved <= 0) continue
+    const head = Math.floor(keep / 2)
+    turn.text = turn.text.slice(0, split + head) + SHORTENED_TOOL_MARK + body.slice(head - keep)
+    excess -= saved
+  }
+}
+
 export interface RebuildTranscript {
   prompt: string
   /** 裁剪后仍留在重建文本里的工具结果原对象，同一编号的不同消息不互换。 */
@@ -477,6 +500,7 @@ export function rebuildTranscript(
       turns.push({ role: 'user', text: note })
     }
   }
+  shortenToolHistory(turns, messages, budget)
   let trimmed = false
   const fits = (): boolean => estimateTokens(render(system, turns, trimmed, budget)) <= budget
 

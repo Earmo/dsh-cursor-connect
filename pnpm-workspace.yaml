@@ -1,5 +1,8 @@
 packages:
   - '.'
 
+# Windows 的 Node 24.15 在密集回环请求中偶发退出，开发脚本与已验证的桌面宿主使用相同运行时。
+useNodeVersion: 24.22.3
+
 # rc 版本刚发布时也会被装上。锁文件配合 --frozen-lockfile 使用。
 minimumReleaseAge: 0

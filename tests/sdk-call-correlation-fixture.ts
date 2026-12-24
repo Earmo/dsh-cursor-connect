@@ -9,6 +9,7 @@ export type SdkAction =
   | { readonly kind: 'delta', readonly update: InteractionUpdate }
   | { readonly kind: 'message', readonly message: SDKMessage }
   | { readonly kind: 'tools', readonly rpcIds: readonly number[] }
+  | { readonly kind: 'callback', readonly name: string }
   | { readonly kind: 'error' }
 
 interface OfflineRun {
@@ -60,6 +61,10 @@ export function createSdkCallFixture(
                 await sendOptions?.onDelta?.({ update: action.update })
               } else if (action.kind === 'message') {
                 yield action.message
+              } else if (action.kind === 'callback') {
+                const callback = sendOptions?.local?.customTools?.[action.name]
+                if (callback === undefined) throw new Error('missing SDK callback')
+                replies.push(await callback.execute({ path: 'same.txt' }, {}))
               } else if (action.kind === 'error') {
                 throw new Error('401 unauthorized')
               } else {

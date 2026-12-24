@@ -4,7 +4,7 @@
  * 每轮工具清单来自 DSH 请求，对外名称加 `dsh__` 前缀。
  * 调用先排队，短窗口内到达的调用合成一批，然后挂起，直到按编号结算。
  * 同一次调用只结算一次。客户端断开时取消这一轮尚未结算的调用。
- * 挂起接近 SDK 的 60 秒上限时，先通知调用方取消运行，再结束 MCP 响应。
+ * HTTP 挂起接近 SDK 的 60 秒上限时先取消运行。进程内回调共用队列和审批流程，独立计时。
  *
  * 挂起、合并和恰好一次结算的行为参考 pi-cursor-sdk 的工具桥
  * （MIT，https://github.com/fitchmultz/pi-cursor-sdk）。
@@ -16,6 +16,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isDeepStrictEqual } from 'node:util'
 import { hasJsonContentType } from './json-content-type.ts'
 import { loopbackHostHeader, loopbackOrigin, remoteIsLoopback } from './loopback.ts'
 import { readHttpBody } from './read-body.ts'
@@ -28,11 +29,17 @@ export const DEFAULT_TOOL_BATCH_WINDOW_MS = 40
 /** SDK 内置 MCP 工具超时。没有公开选项，这里不能把它改长。 */
 export const SDK_MCP_TOOL_TIMEOUT_MS = 60_000
 /**
- * 提前取消的余量。计时从调用派发开始，比 SDK 客户端发请求更晚，
+ * 提前取消的余量。计时从桥接收请求开始，比 SDK 客户端发请求更晚，
  * 余量用来在 SDK 把挂起调用当成工具失败交给模型之前停掉这一轮。
  */
 export const PENDING_CALL_TIMEOUT_MARGIN_MS = 5_000
 export const DEFAULT_PENDING_CALL_TIMEOUT_MS = SDK_MCP_TOOL_TIMEOUT_MS - PENDING_CALL_TIMEOUT_MARGIN_MS
+/** 进程内回调没有 HTTP 请求期限。仍对失去宿主的调用设置释放上限。 */
+export const LOCAL_TOOL_TIMEOUT_MS = 10 * 60_000
+const LONG_RUNNING_TOOLS = new Set(['pwsh', 'bash', 'mcp_execute_tool'])
+const MCP_CALL_TIMEOUT = /^(?:Error:\s*)?(?:stdio\s+)?tools\/call timeout after \d+ms\s*$/i
+const MCP_TIMEOUT_NOTE = '[DSH] The underlying job may still be running. Check its status or saved output before retrying. '
+  + 'If the tool supports background jobs, request a job ID and poll with a short wait.'
 
 /** 挂起调用计时用的时钟。默认实现调用全局定时器，不替换它。 */
 export interface TimeoutHandle {
@@ -89,6 +96,10 @@ export interface ToolOutput {
 export interface ToolRun {
   /** 这一轮专属地址，路径是令牌再加 run 编号。取消后该地址失效。 */
   readonly url: string
+  /** 每次 send 独立绑定。被绑定的名字不再通过 HTTP MCP 暴露。 */
+  bindLocalTools(): readonly BridgeCallbackTool[]
+  /** 进入空闲前关闭全部工具入口。有未完成的迟到调用时不允许复用。 */
+  park(): boolean
   nextBatch(): Promise<readonly DispatchedToolCall[] | undefined>
   /** 记录已经写给 DSH 的一批调用，供断连或超时后恢复。 */
   markIssued(batch: readonly DispatchedToolCall[]): void
@@ -139,7 +150,7 @@ export interface McpBridge {
 
 /**
  * batchWindowMs 是并行调用合成一批前等待的毫秒数，缺省 40。
- * pendingTimeoutMs 是挂起调用主动取消前的等待，缺省比 SDK 的 60 秒早 5 秒。
+ * pendingTimeoutMs 控制 HTTP 工具的等待上限，进程内回调使用独立的本地上限。
  */
 export interface McpBridgeOptions {
   batchWindowMs?: number
@@ -154,8 +165,8 @@ interface PendingCall {
   name: string
   argumentsJson: string
   state: 'queued' | 'dispatched' | 'settled'
-  res: ServerResponse
-  rpcId: JsonRpcId
+  reply: (output: ToolOutput) => void
+  deadline: number
   issued: boolean
   responded: boolean
 }
@@ -340,9 +351,15 @@ export function createMcpBridge(options: McpBridgeOptions = {}): McpBridge {
   }
 }
 
+/** 仅向 DSH 派发请求。回调本身不执行命令，也不替宿主做审批决定。 */
+export interface BridgeCallbackTool extends ListedTool {
+  execute(args: Record<string, unknown>): Promise<ToolOutput>
+}
+
 class Run implements ToolRun {
   readonly url: string
   private readonly byName = new Map<string, BridgeTool>()
+  private callbacks = new Map<string, BridgeTool>()
   private readonly pending = new Map<string, PendingCall>()
   private readonly queued: PendingCall[] = []
   private readonly batchWaiters: Array<(batch: readonly DispatchedToolCall[] | undefined) => void> = []
@@ -369,7 +386,58 @@ class Run implements ToolRun {
   }
 
   replaceTools(tools: readonly BridgeTool[]): void {
+    const previous = new Map(this.byName)
     this.fill(tools)
+    // SDK 在 send 内不能更新回调定义。撤销或变更后旧回调失效，新定义由 HTTP 提供。
+    const revoked = new Set<string>()
+    for (const [name, tool] of previous) {
+      if (isDeepStrictEqual(tool, this.byName.get(name))) continue
+      this.callbacks.delete(name)
+      revoked.add(name)
+    }
+    if (revoked.size === 0) return
+    // 在上一批等待期间可能已有下一批排队。仅已交给 DSH 的调用可以按旧定义接收结果。
+    for (const call of this.pending.values()) {
+      if (call.issued || !revoked.has(call.name)) continue
+      this.pending.delete(call.id)
+      call.state = 'settled'
+      this.respond(call, unavailableTool())
+    }
+    this.armPendingTimeout()
+  }
+
+  bindLocalTools(): readonly BridgeCallbackTool[] {
+    const bindings = new Map<string, BridgeTool>()
+    this.callbacks = bindings
+    if (this.cancelled || this.expiring) return []
+    // DSH 等整批完成才交回结果。长短工具混用 HTTP 时，短工具仍会在 55 秒取消整批。
+    if (![...this.byName.keys()].some(name => LONG_RUNNING_TOOLS.has(name))) return []
+    const callbacks: BridgeCallbackTool[] = []
+    for (const tool of this.byName.values()) {
+      bindings.set(tool.name, tool)
+      callbacks.push({
+        ...listedTool(tool),
+        execute: async args => {
+          if (this.cancelled || this.expiring || this.callbacks !== bindings || !bindings.has(tool.name)) {
+            return unavailableTool()
+          }
+          const json = JSON.stringify(args)
+          if (Buffer.byteLength(json) > REQUEST_BODY_LIMIT) {
+            return { parts: [{ type: 'text', text: 'request body too large' }], isError: true }
+          }
+          return new Promise<ToolOutput>(resolve => {
+            this.enqueue(tool.name, json, LOCAL_TOOL_TIMEOUT_MS, resolve)
+          })
+        },
+      })
+    }
+    return callbacks
+  }
+
+  park(): boolean {
+    this.callbacks.clear()
+    this.byName.clear()
+    return !this.cancelled && !this.expiring && this.pending.size === 0
   }
 
   hasPending(id: string): boolean {
@@ -386,14 +454,7 @@ class Run implements ToolRun {
   }
 
   listedTools(): readonly ListedTool[] {
-    return [...this.byName.values()].map(tool => {
-      const listed: ListedTool = {
-        name: `${DSH_TOOL_PREFIX}${tool.name}`,
-        inputSchema: plainSchema(tool.parameters),
-      }
-      if (tool.description !== undefined) listed.description = tool.description
-      return listed
-    })
+    return [...this.byName.values()].filter(tool => !this.callbacks.has(tool.name)).map(listedTool)
   }
 
   /**
@@ -404,23 +465,30 @@ class Run implements ToolRun {
     if (this.cancelled) return false
     if (!mcpName.startsWith(DSH_TOOL_PREFIX)) return false
     const name = mcpName.slice(DSH_TOOL_PREFIX.length)
-    if (!this.byName.has(name)) return false
-    const call: PendingCall = {
-      id: `call_${randomBytes(12).toString('hex')}`,
-      name,
-      argumentsJson: argumentsJson(args),
-      state: 'queued',
-      res,
-      rpcId,
-      issued: false,
-      responded: false,
-    }
-    this.pending.set(call.id, call)
+    if (!this.byName.has(name) || this.callbacks.has(name)) return false
+    const call = this.enqueue(name, argumentsJson(args), this.pendingTimeoutMs, output => {
+      writeRpc(res, { jsonrpc: '2.0', id: rpcId, result: { content: output.parts, isError: output.isError } })
+    })
     res.on('close', () => {
       if (call.responded || call.state === 'settled') return
       call.responded = true
       this.failFromClient()
     })
+    return true
+  }
+
+  private enqueue(name: string, json: string, timeoutMs: number, reply: (output: ToolOutput) => void): PendingCall {
+    const call: PendingCall = {
+      id: `call_${randomBytes(12).toString('hex')}`,
+      name,
+      argumentsJson: json,
+      state: 'queued',
+      reply,
+      deadline: this.clock.now() + timeoutMs,
+      issued: false,
+      responded: false,
+    }
+    this.pending.set(call.id, call)
     // 取消还没写完响应时，新调用先挂着，和这一轮一起以取消结束。
     // 立刻回 unknown tool 会在运行停下之前把工具错误交给模型。
     if (!this.expiring) {
@@ -435,13 +503,15 @@ class Run implements ToolRun {
     } catch {
       // 观察者失败不能把已经挂起的调用留在队列外面。
     }
-    return true
+    return call
   }
 
   nextBatch(): Promise<readonly DispatchedToolCall[] | undefined> {
     if (this.cancelled || this.expiring) return Promise.resolve(undefined)
-    const buffered = this.batchBuffer.shift()
-    if (buffered !== undefined) return Promise.resolve(buffered)
+    while (this.batchBuffer.length > 0) {
+      const buffered = this.batchBuffer.shift()?.filter(call => this.hasPending(call.id))
+      if (buffered?.length) return Promise.resolve(buffered)
+    }
     return new Promise(resolve => {
       this.batchWaiters.push(resolve)
     })
@@ -461,7 +531,7 @@ class Run implements ToolRun {
     call.state = 'settled'
     this.pending.delete(id)
     this.respond(call, output)
-    this.disarmPendingTimeoutIfIdle()
+    this.armPendingTimeout()
     return true
   }
 
@@ -532,6 +602,8 @@ class Run implements ToolRun {
   private finishPending(): boolean {
     if (this.cancelled) return false
     this.cancelled = true
+    this.callbacks.clear()
+    this.byName.clear()
     this.expiring = false
     if (this.timer !== undefined) {
       clearTimeout(this.timer)
@@ -570,19 +642,20 @@ class Run implements ToolRun {
   }
 
   private armPendingTimeout(): void {
-    if (this.pendingTimer !== undefined || this.cancelled || this.expiring) return
-    if (!this.hasDispatched()) return
+    // 同批可能包含两种通道。按最早的绝对期限计时，结算短调用不会提前取消余下的长调用。
+    this.disarmPendingTimeout()
+    if (this.cancelled || this.expiring) return
+    let deadline = Infinity
+    for (const call of this.pending.values()) {
+      if (call.state === 'dispatched') deadline = Math.min(deadline, call.deadline)
+    }
+    if (deadline === Infinity) return
     const timer = this.clock.setTimeout(() => {
       this.pendingTimer = undefined
       this.expire()
-    }, this.pendingTimeoutMs)
+    }, Math.max(0, deadline - this.clock.now()))
     timer.unref?.()
     this.pendingTimer = timer
-  }
-
-  private disarmPendingTimeoutIfIdle(): void {
-    if (this.hasDispatched()) return
-    this.disarmPendingTimeout()
   }
 
   private disarmPendingTimeout(): void {
@@ -591,24 +664,16 @@ class Run implements ToolRun {
     this.pendingTimer = undefined
   }
 
-  private hasDispatched(): boolean {
-    for (const call of this.pending.values()) {
-      if (call.state === 'dispatched') return true
-    }
-    return false
-  }
-
   private respond(call: PendingCall, output: ToolOutput): void {
     if (call.responded) return
     call.responded = true
-    writeRpc(call.res, {
-      jsonrpc: '2.0',
-      id: call.rpcId,
-      result: {
-        content: output.parts,
-        isError: output.isError,
-      },
-    })
+    // 等待远端 MCP 响应超时不能证明实际工作已停止，保留错误原文和失败标记。
+    const first = output.parts[0]
+    if (call.name === 'mcp_execute_tool' && output.isError && first?.type === 'text' && MCP_CALL_TIMEOUT.test(first.text)) {
+      call.reply({ ...output, parts: [...output.parts, { type: 'text', text: MCP_TIMEOUT_NOTE }] })
+      return
+    }
+    call.reply(output)
   }
 }
 
@@ -616,6 +681,18 @@ interface ListedTool {
   name: string
   description?: string
   inputSchema: Readonly<Record<string, unknown>> | { type: 'object', properties: Record<string, never> }
+}
+
+function unavailableTool(): ToolOutput {
+  return { parts: [{ type: 'text', text: 'tool no longer available' }], isError: true }
+}
+
+function listedTool(tool: BridgeTool): ListedTool {
+  return {
+    name: `${DSH_TOOL_PREFIX}${tool.name}`,
+    inputSchema: plainSchema(tool.parameters),
+    ...tool.description === undefined ? {} : { description: tool.description },
+  }
 }
 
 function argumentsJson(value: unknown): string {

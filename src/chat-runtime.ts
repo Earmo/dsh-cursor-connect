@@ -7,6 +7,8 @@
  * @module dsh-cursor-connect/chat-runtime
  */
 
+import type { BridgeCallbackTool } from './mcp-bridge.ts'
+
 /** 一次列模型得到的条目。变体上的 isDefault 是该模型自己的默认配置。 */
 export interface CursorListedModel {
   id: string
@@ -55,14 +57,15 @@ export interface CursorUsage {
   reasoningTokens?: number
 }
 
+
 /** 已经从 SDK 事件收成 shim 能翻译的几种。 */
 export type CursorStreamEvent =
   | { type: 'thinking', text: string }
   | { type: 'assistant', text: string }
   | { type: 'usage', usage: CursorUsage }
   | { type: 'status', status: string, message?: string }
-  /** Cursor 自己压缩了上下文。这条 agent 之后不能再增量复用。 */
-  | { type: 'summary' }
+  /** 正常摘要允许本次运行交回工具结果。降级裁剪可能丢失信息，必须从宿主历史重建。 */
+  | { type: 'summary', fallback?: true }
 
 export interface CursorRunResult {
   status: string
@@ -75,6 +78,10 @@ export interface CursorRunResult {
 
 /** 一轮发送。取消后流应当结束，wait 给出取消或错误。 */
 export interface CursorRunHandle {
+  /** 本次发送中已完成的模型调用累计值。等待工具时普通流可能仍然挂起。 */
+  modelUsage?(): Readonly<CursorUsage> | undefined
+  /** 每段结束时消费一次。仅在多次调用的明细与该段总量吻合时提供末次调用样本。 */
+  takeLastCallUsage?(inputTokens: number, outputTokens: number): Readonly<CursorUsage> | undefined
   stream(): AsyncIterable<CursorStreamEvent>
   cancel(): Promise<void>
   wait(): Promise<CursorRunResult>
@@ -112,12 +119,14 @@ export interface CursorMcpEndpoint {
  * close 必须释放工作目录。
  */
 export interface CursorLocalAgent {
-  send(prompt: string | CursorPrompt): Promise<CursorRunHandle>
+  send(prompt: string | CursorPrompt, localTools?: readonly BridgeCallbackTool[]): Promise<CursorRunHandle>
   close(): void
 }
 
 /** shim 依赖的运行时。测试替换整个对象。 */
 export interface CursorChatRuntime {
+  /** 运行时能够通过进程内回调等待 DSH 的长工具。其余运行时沿用 HTTP。 */
+  readonly supportsLocalTools?: boolean
   listCatalog(apiKey: string): Promise<readonly CursorListedModel[]>
   createLocalAgent(input: {
     apiKey: string
