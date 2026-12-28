@@ -2,6 +2,12 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.3.0（2026-12-28）
+
+### 新增
+
+- 支持 DSH `0.4.0-rc.1`，保留 `0.3.0-rc.1` 与 `0.2.2-rc.3` 至 `0.2.2-rc.5` 的版本匹配和旧接口。开发与本地回归改用 Cordis `4.3.0`、Schemastery `3.21.0` 和 pi-ai `1.11.0`。账号登录同时注入 `connection.authentication` 与 `connection:authentication`，兼容 0.4 的关联服务键和仍使用点号的旧宿主。沿用现有 profile、模型勾选和凭据格式。
+
 ## 1.2.2（2026-12-24）
 
 ### 修复

@@ -46,7 +46,7 @@ const IMAGE_BUDGETS = {
   maxRequestImages: 50,
   imageOffloadCountQuantum: 10,
   requestImagePixelBudget: 2048 * 2048,
-  // 0.3 按 20 份均分 Base64 请求预算，再应用单图原始字节上限。0.2 只读旧字段。
+  // 0.3 起按 20 份均分 Base64 请求预算，再应用单图原始字节上限。0.2 只读旧字段。
   requestImageBudgetCount: 20,
   maxImageBytes: 1024 * 1024,
   requestImageMaxBytes: 1024 * 1024,

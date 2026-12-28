@@ -454,7 +454,9 @@ describe('插件挂上凭据路由', () => {
     }
   })
 
-  it('Cordis 4.2 下经子服务 connection.authentication 认证的桌面和浏览器会话可通过全部受保护路由', async () => {
+  it.each(['connection.authentication', 'connection:authentication'] as const)(
+    '经子服务 %s 认证的桌面和浏览器会话可通过全部受保护路由',
+    async (authenticationService) => {
     const profile = mkdtempSync(join(tmpdir(), 'cursor-cordis-auth-'))
     onTestFinished(() => rmSync(profile, { recursive: true, force: true }))
     const routes = new Map<string, Handler>()
@@ -466,7 +468,7 @@ describe('插件挂上凭据路由', () => {
 
     class FakeAuthentication extends Service {
       constructor(ctx: Context) {
-        super(ctx, 'connection.authentication')
+        super(ctx, authenticationService)
       }
       authenticate(req: IncomingMessage) {
         const cookie = req.headers.cookie
@@ -479,10 +481,10 @@ describe('插件挂上凭据路由', () => {
       readonly authentication: FakeAuthentication
       constructor(ctx: Context) {
         super(ctx, 'connection')
-        this.authentication = (ctx as unknown as Record<string, FakeAuthentication>)['connection.authentication']!
+        this.authentication = (ctx as unknown as Record<string, FakeAuthentication>)[authenticationService]!
       }
       admit(req: IncomingMessage) {
-        // 与 DSH 0.3 HostConnectionService.admit 相同：通过 this.authentication 读取子服务。
+        // 与宿主 HostConnectionService.admit 相同：通过 this.authentication 读取子服务。
         return this.authentication.authenticate(req)
       }
     }
@@ -500,7 +502,7 @@ describe('插件挂上凭据路由', () => {
       await ctx.plugin(LlmRuntime)
       await ctx.plugin((hostCtx: Context) => {
         new FakeAuthentication(hostCtx)
-        hostCtx.inject(['connection.authentication'], (scoped) => {
+        hostCtx.inject([authenticationService], (scoped) => {
           new FakeHostConnection(scoped)
         })
       })

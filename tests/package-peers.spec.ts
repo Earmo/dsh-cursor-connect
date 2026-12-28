@@ -22,15 +22,18 @@ describe('发布包的宿主依赖', () => {
     expect(satisfies(version ?? '', range), `${name}@${version} 不满足 ${range}`).toBe(true)
   })
 
-  it.each(hostPeers)('%s 接受已验证的 0.2.2-rc.5 和 0.3.0-rc.1', (name, range) => {
+  it.each(hostPeers)('%s 接受已验证的 0.2.2-rc.5、0.3.0-rc.1 和 0.4.0-rc.1', (name, range) => {
     expect(satisfies('0.2.2-rc.5', range), name).toBe(true)
     expect(satisfies('0.3.0-rc.1', range), name).toBe(true)
     expect(satisfies('0.3.0', range), name).toBe(true)
+    expect(satisfies('0.4.0-rc.1', range), name).toBe(true)
+    expect(satisfies('0.4.0', range), name).toBe(true)
   })
 
-  it.each(hostPeers)('%s 不接受下一条未验证的 0.4.0 发布线', (name, range) => {
-    expect(satisfies('0.4.0-rc.1', range), name).toBe(false)
-    expect(satisfies('0.4.0', range), name).toBe(false)
+  it.each(hostPeers)('%s 不接受未验证的 0.4.0 alpha 和下一条 0.5.0 发布线', (name, range) => {
+    expect(satisfies('0.4.0-alpha.1', range), name).toBe(false)
+    expect(satisfies('0.5.0-rc.1', range), name).toBe(false)
+    expect(satisfies('0.5.0', range), name).toBe(false)
   })
 
   it('官方宿主包不作为插件私有运行依赖安装', () => {

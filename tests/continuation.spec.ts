@@ -9,7 +9,7 @@ import { hasDshMetrics, openDshStopHost } from './dsh-stop-host-fixture.ts'
 import { createSdkCallFixture, type SdkAction } from './sdk-call-correlation-fixture.ts'
 
 // 模拟由宿主各生产者扩展的来源。提醒和真实输入可以具有完全相同的正文。
-declare module '@deepseek-ai/dsh-llm/message' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'time-context': { kind: 'time-context' }
     'runtime-context': { kind: 'runtime-context' }

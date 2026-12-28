@@ -335,16 +335,24 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // DSH 0.3 的 connection.admit 经 Cordis 代理读取子服务 connection.authentication；
-  // 在含该子服务的宿主上按需注入，旧宿主继续直接读取 ctx.get('connection')。
+  // 0.4 把关联键改成 connection:authentication，旧点号写法仍会被规范过去。
+  // 两套键都按需注入，旧宿主缺少对应子服务时继续直接读取 ctx.get('connection')。
   let connectionCtx: Context = ctx
   if (profileDirectory !== undefined) {
-    ctx.inject(['connection', 'connection.authentication'], (scoped) => {
-      if (typeof scoped.get !== 'function') return
+    let connectionBound = false
+    const bindConnection = (scoped: Context): (() => void) | void => {
+      if (typeof scoped.get !== 'function' || connectionBound) return
+      connectionBound = true
       connectionCtx = scoped
       return () => {
-        if (connectionCtx === scoped) connectionCtx = ctx
+        if (connectionCtx === scoped) {
+          connectionBound = false
+          connectionCtx = ctx
+        }
       }
-    })
+    }
+    ctx.inject(['connection', 'connection:authentication'], bindConnection)
+    ctx.inject(['connection', 'connection.authentication'], bindConnection)
   }
 
   ctx.inject(['webServer'], (webCtx) => {

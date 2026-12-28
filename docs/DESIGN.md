@@ -24,12 +24,12 @@
 
 ### DSH 版本兼容
 
-开发基线为 DSH `0.3.0-rc.1`，保留 `0.2.2-rc.3` 至 `0.2.2-rc.5` 的运行路径。`engines.dsh` 和 DSH peer 使用相同范围，显式包含两代候选版。宿主入口使用 ESM，SDK、Cordis、Schemastery、pi-ai 和 DSH 服务及其类型均外置。独立 CLI 不导入宿主服务。
+开发基线为 DSH `0.4.0-rc.1`，保留 `0.3.0-rc.1` 与 `0.2.2-rc.3` 至 `0.2.2-rc.5` 的运行路径。`engines.dsh` 和 DSH peer 使用相同范围，显式包含三代候选版。宿主入口使用 ESM，SDK、Cordis、Schemastery、pi-ai 和 DSH 服务及其类型均外置。独立 CLI 不导入宿主服务。
 
-- **生命周期。** Cordis `4.2.0` 通过 `ctx[Context.root]` 共享凭据写入队列，旧版使用 `ctx.root`。带 profile 的路由另按需注入 `connection` 与 `connection.authentication`，避免 Cordis 代理在 `connection.admit()` 访问子服务时抛出未注入错误；旧宿主缺少该子服务时继续直接读取 `ctx.get('connection')`。模型、发现服务和 Web 路由的注册由各自的插件实例释放。
+- **生命周期。** Cordis `4.2.0` 起通过 `ctx[Context.root]` 共享凭据写入队列，旧版使用 `ctx.root`。带 profile 的路由另按需注入 `connection` 与认证子服务：0.3 使用 `connection.authentication`，0.4 使用 `connection:authentication`，避免 Cordis 代理在 `connection.admit()` 访问子服务时抛出未注入错误；旧宿主缺少该子服务时继续直接读取 `ctx.get('connection')`。模型、发现服务和 Web 路由的注册由各自的插件实例释放。
 - **设置与审批。** `dsh-client-ui-settings` 提供 `configForms`，`settings.section` 由设置外壳声明。客户端移除对 `dsh-client-ui-settings-plugins` 的依赖，通过 `dsh-client-ui-session-status` 提供的会话状态判断审批。标题栏插槽缺少必要 Hook 时隐藏停止按钮。`conversation.cancel()` 成功返回空值或旧版的 `{ ok: true }`，失败后允许重试。
 - **浏览器模块。** `window.__ModuleLoader__.load` 仍按包名登记工厂，React 和 JSX 运行时由宿主提供。新版渲染器从 `meta().stylesheets` 读取卡片样式并管理其生命周期。旧版仅更新当前包的样式节点，卸载时移除。
-- **模型参数。** pi-ai `1.9.0` 对应的 DSH 适配器会推断默认 `off`。插件仅保留能从 Cursor 默认值精确映射出的 `defaultEffort`，防止宿主在准备调用时把推断值当作手动选择。图片请求按 20 MiB 的 Base64 总预算和 `requestImageBudgetCount = 20` 计算，每份可用 768 KiB 编码前数据。旧宿主继续读取 `requestImageMaxBytes` 的 1 MiB 上限。
+- **模型参数。** pi-ai `1.9.0` 起对应的 DSH 适配器会推断默认 `off`。插件仅保留能从 Cursor 默认值精确映射出的 `defaultEffort`，防止宿主在准备调用时把推断值当作手动选择。图片请求按 20 MiB 的 Base64 总预算和 `requestImageBudgetCount = 20` 计算，每份可用 768 KiB 编码前数据。旧宿主继续读取 `requestImageMaxBytes` 的 1 MiB 上限。
 
 ## 三、模块结构
 

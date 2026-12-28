@@ -58,28 +58,28 @@ describe('插件身份', () => {
     expect(pkg.engines.node).toBe('^22.19.0 || >=24')
   })
 
-  it('宿主版本检查与 npm 的 DSH peer 范围均接受两代已验证的预发布版', () => {
+  it('宿主版本检查与 npm 的 DSH peer 范围均接受三代已验证的预发布版', () => {
     const peers = Object.entries(pkg.peerDependencies).filter(([id]) => id.startsWith('@deepseek-ai/dsh-'))
     expect(peers.map(([id]) => id)).toEqual(expect.arrayContaining([
       '@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-client-ui-slots', '@deepseek-ai/dsh-client-locale',
       '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-llm-pi-ai', '@deepseek-ai/dsh-settings', '@deepseek-ai/dsh-attachment',
     ]))
-    for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0']) {
+    for (const version of ['0.2.2-rc.3', '0.2.2-rc.5', '0.3.0-rc.1', '0.3.0', '0.4.0-rc.1', '0.4.0']) {
       expect(evaluatePluginCompatibility(pkg, {}, version)).toBeUndefined()
       for (const [id, range] of peers) {
         expect(range, id).toBe(pkg.engines.dsh)
         expect(satisfies(version, range), `${id} ${version}`).toBe(true)
       }
     }
-    for (const version of ['0.3.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
+    for (const version of ['0.3.0-alpha.1', '0.4.0-alpha.1', '0.5.0-rc.1', '0.5.0']) {
       expect(evaluatePluginCompatibility(pkg, {}, version)?.requirements).toEqual({ 'engines.dsh': pkg.engines.dsh })
     }
     for (const [id, version] of Object.entries(pkg.devDependencies)) {
-      if (id.startsWith('@deepseek-ai/dsh-')) expect(version, id).toBe('0.3.0-rc.1')
+      if (id.startsWith('@deepseek-ai/dsh-')) expect(version, id).toBe('0.4.0-rc.1')
     }
     for (const [id, versions] of Object.entries({
-      '@deepseek-ai/cordis': ['4.1.0', '4.2.0'], '@deepseek-ai/schemastery': ['3.19.0', '3.20.0'],
-      '@earendil-works/pi-ai': ['1.3.0', '1.9.0'], react: ['18.3.1', '19.3.1'],
+      '@deepseek-ai/cordis': ['4.1.0', '4.2.0', '4.3.0'], '@deepseek-ai/schemastery': ['3.19.0', '3.20.0', '3.21.0'],
+      '@earendil-works/pi-ai': ['1.3.0', '1.9.0', '1.11.0'], react: ['18.3.1', '19.3.1'],
     })) {
       expect(pkg.devDependencies[id]).toBe(versions.at(-1))
       for (const version of versions) expect(satisfies(version, pkg.peerDependencies[id] ?? ''), id).toBe(true)
