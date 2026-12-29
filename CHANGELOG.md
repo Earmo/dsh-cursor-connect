@@ -2,6 +2,13 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.3.1（2026-12-29）
+
+### 修复
+
+- Cursor SDK 报告 `connection_stalled` 时，DSH 现在收到 `TIMEOUT`。此前插件返回 502，工具结果已交回时，后续重试还可能报 `EMPTY_RESPONSE`，掩盖最初的连接故障。
+- 续答开始输出前连接停滞时，原会话可在同一身份下用已有工具结果重建。用 DSH `0.4.0-rc.1` 的重试模块和模拟 SDK 回放，旧版连续 5 次重试均为空，新版首次重试即完成。连续模拟两次中断也能恢复，工具只执行一次。
+
 ## 1.3.0（2026-12-28）
 
 ### 新增

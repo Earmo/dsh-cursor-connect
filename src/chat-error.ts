@@ -93,6 +93,10 @@ function mentionsTimeout(message: string): boolean {
   return /\btime(?:d)?\s*out\b|\btimeout\b/i.test(message)
 }
 
+function mentionsConnectionStalled(message: string): boolean {
+  return /\bconnection[\s_-]+stalled\b/i.test(message)
+}
+
 function mentionsAuth(message: string): boolean {
   return /api[_ -]?key|unauthori[sz]ed|unauthenticated|not[\s_-]+logged[\s_-]+in|\b(?:401|403)\b/i.test(message)
 }
@@ -128,7 +132,10 @@ export function classifyCursorChatFailure(error: unknown): CursorChatFailure {
     return FAILURES.context
   }
   if (mentionsModel(message) || (name === 'ConfigurationError' && /model/i.test(message))) return FAILURES.model
-  if (mentionsTimeout(message) || status === 408 || status === 504 || code === 'ETIMEDOUT') return FAILURES.timeout
+  if (mentionsTimeout(message) || mentionsConnectionStalled(message)
+    || status === 408 || status === 504 || code === 'ETIMEDOUT' || code === 'CONNECTION_STALLED') {
+    return FAILURES.timeout
+  }
   if (mentionsAuth(message) || (name === 'ConfigurationError' && /api[_ -]?key|unauthori[sz]ed/i.test(message))) {
     return FAILURES.auth
   }

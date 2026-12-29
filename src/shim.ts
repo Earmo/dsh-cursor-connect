@@ -25,6 +25,7 @@ import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { withAbortSignal } from './abortable.ts'
 import { classifyCursorChatFailure, cursorChatFailureBody } from './chat-error.ts'
+import { cursorKeyFingerprint } from './credentials.ts'
 import { hasJsonContentType } from './json-content-type.ts'
 import { loopbackHostHeader, loopbackOrigin, remoteIsLoopback } from './loopback.ts'
 import { createMcpBridge, defaultTimeoutClock, type BridgeTool, type DispatchedToolCall, type McpBridge, type TimeoutClock, type TimeoutHandle, type ToolContentPart, type ToolRun } from './mcp-bridge.ts'
@@ -482,8 +483,22 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       owned.toolRun.replaceTools(requestedTools(body.tools))
       owned.pendingFingerprint = fingerprint
       owned.isIncrementalSend = false
-      settleMatching(owned, current, supportsImages ? continuationToolImagesByCall(toolContext) : undefined, referenceNote, reminders)
+      // drive 失败时会清理原回合。保留它的停止信号，只允许已结算的结果整批重试。
+      const continuationSignal = owned.hostStop?.signal
+      const continuationIds = settleMatching(
+        owned, current, supportsImages ? continuationToolImagesByCall(toolContext) : undefined, referenceNote, reminders,
+      )
       const outcome = await drive(res, owned, modelId, () => undefined, signal)
+      if (outcome === 'failed' && !owned.started && continuationSignal?.aborted !== true && signal?.aborted !== true
+        && isRetryableContinuationFailure(owned.failure)) {
+        rememberRebuildIds(
+          owned.sessionId,
+          combineAbortSignals(continuationSignal, signal),
+          continuationIds,
+          cursorKeyFingerprint(owned.apiKey),
+          new Set(continuationIds),
+        )
+      }
       if (outcome !== 'auth-retry') return
       const retry = await finishAuth(res, owned, true, () => undefined, signal)
       if (retry !== 'auth') return
@@ -499,8 +514,9 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       return
     }
     const claim: RebuildClaim = owned === undefined
-      ? claimRebuild(trailing, echoedCallIds(messages, trailingMessages), sessionId)
+      ? claimRebuild(trailing, echoedCallIds(messages, trailingMessages), sessionId, apiKey, signal)
       : { kind: 'none' }
+    const runSignal = claim.kind === 'claimed' ? combineAbortSignals(claim.signal, signal) : signal
     if (claim.kind === 'ignored' || (claim.kind === 'none' && owned === undefined
       && trailing.length > 0 && (identityChanged || options.browserAuthentication?.() === true
         || sessions.some(sessionBlocksStrayToolResult)))) {
@@ -508,10 +524,10 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       return
     }
     let claimSettled = false
-    const settleClaim = (outcome: DriveResult): void => {
+    const settleClaim = (outcome: DriveResult, visible = false): void => {
       if (claim.kind !== 'claimed' || claimSettled) return
       claimSettled = true
-      finishRebuildClaim(claim.marks, outcome === 'continued' || outcome === 'tools')
+      finishRebuildClaim(claim.marks, outcome === 'continued' || outcome === 'tools' || (outcome === 'failed' && visible))
     }
     const tools = requestedTools(body.tools)
     const history = claim.kind === 'claimed'
@@ -533,7 +549,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       fingerprint,
       canRetry,
       sessionId,
-      signal,
+      runSignal,
     )
     if (!sawAuth && claim.kind !== 'claimed') {
       const pooled = claimParked(messages, fingerprint, modelId, apiKey, selection, sessionId)
@@ -558,7 +574,10 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       }
     }
 
-    if (!canContinueChat(res, signal)) return
+    if (!canContinueChat(res, runSignal)) {
+      settleClaim('disconnected')
+      return
+    }
     if (mismatch !== undefined) {
       try {
         options.onRebuild?.(mismatch)
@@ -765,7 +784,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     apiKey: string,
     selection: CursorModelSelection,
     tools: readonly BridgeTool[],
-    settleClaim: (outcome: DriveResult) => void,
+    settleClaim: (outcome: DriveResult, visible?: boolean) => void,
     fingerprint: ContextFingerprint,
     canRetry: boolean,
     sessionId: string,
@@ -975,7 +994,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     res: ServerResponse,
     session: LiveRun,
     modelId: string,
-    settleClaim: (outcome: DriveResult) => void,
+    settleClaim: (outcome: DriveResult, visible?: boolean) => void,
     signal: AbortSignal | undefined,
   ): Promise<DriveResult> {
     session.attached = res
@@ -1016,7 +1035,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       if (session.failure?.kind === 'auth' && !session.started) return 'auth-retry'
       ending = true
       const outcome: DriveResult = session.unsuccessful === true || session.failure !== undefined ? 'failed' : 'continued'
-      settleClaim(outcome)
+      settleClaim(outcome, session.started && session.failure !== undefined)
       writeFinal(res, session, modelId, pause.id, pause.created)
       if (outcome === 'failed') {
         if (session.failure?.credentialRejected === true) options.onCredentialRejected?.(session.apiKey)
@@ -1043,12 +1062,12 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         return 'disconnected'
       }
       const classified = classifyCursorChatFailure(error)
-      session.failure = classified
+      session.failure = retainFailure(session.failure, classified)
       ending = true
-      if (!session.started && classified.kind === 'auth') return 'auth-retry'
-      settleClaim('failed')
+      if (!session.started && session.failure.kind === 'auth') return 'auth-retry'
+      settleClaim('failed', session.started)
       writeFinal(res, session, modelId, 'chatcmpl-cursor', Math.floor(Date.now() / 1000))
-      if (classified.credentialRejected === true) options.onCredentialRejected?.(session.apiKey)
+      if (session.failure.credentialRejected === true) options.onCredentialRejected?.(session.apiKey)
       void abandon(session, true).catch(() => {
         // 错误响应已经可见。清理任务独立跟踪，不挡住重试。
       })
@@ -1115,7 +1134,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
               message: result.errorMessage ?? '',
             })
             // 终态可能只有通用错误，保留流中已经提供的明确失败原因。
-            if (failure.kind !== 'unknown' || session.failure === undefined) session.failure = failure
+            session.failure = retainFailure(session.failure, failure)
           }
         }
         return { kind: 'done', id, created }
@@ -1131,7 +1150,7 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         session.started = true
         sawRole = true
       } else if (event.type === 'status' && event.status.toLowerCase() === 'error') {
-        session.failure = classifyCursorChatFailure({ message: event.message ?? '' })
+        session.failure = retainFailure(session.failure, classifyCursorChatFailure({ message: event.message ?? '' }))
       }
     }
     return { kind: 'done', id, created }
@@ -1258,10 +1277,31 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
   }
 
   function rememberRebuild(session: LiveRun, ids: readonly string[]): void {
+    rememberRebuildIds(
+      session.sessionId,
+      session.hostStop?.signal,
+      ids,
+      cursorKeyFingerprint(session.apiKey),
+    )
+  }
+
+  function rememberRebuildIds(
+    sessionId: string,
+    signal: AbortSignal | undefined,
+    ids: readonly string[],
+    keyFingerprint: string,
+    strictIds?: ReadonlySet<string>,
+  ): void {
     if (closeRequested || ids.length === 0) return
     const now = clock.now()
-    // agent 释放后只留回合信号供恢复时检查，无需继续订阅或保留 SDK 运行。
-    const source: RebuildSource = { sessionId: session.sessionId, signal: session.hostStop?.signal, recovering: false }
+    // 恢复只依赖编号、身份指纹和停止信号，不保留 SDK 运行、凭据或工具正文。
+    const source: RebuildSource = {
+      sessionId,
+      signal,
+      keyFingerprint,
+      recovering: false,
+      ...strictIds === undefined ? {} : { strictIds },
+    }
     for (const id of ids) {
       if (!rebuildMarks.has(id)) rebuildMarks.set(id, { source, at: now, state: 'open' })
     }
@@ -1272,9 +1312,58 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
     results: readonly ToolResultInput[],
     echoedIds: ReadonlySet<string>,
     sessionId: string,
+    apiKey: string,
+    signal: AbortSignal | undefined,
   ): RebuildClaim {
     if (results.length === 0) return { kind: 'none' }
     pruneRebuildMarks(clock.now())
+    const fingerprint = cursorKeyFingerprint(apiKey)
+    const tracked = results.flatMap(result => {
+      const mark = rebuildMarks.get(result.id)
+      return mark === undefined ? [] : [mark]
+    })
+    if (tracked.some(mark => mark.source.strictIds !== undefined)) {
+      return claimStrictBatch(results, tracked, sessionId, fingerprint, signal)
+    }
+    return claimLooseBatch(results, echoedIds, sessionId, fingerprint, signal)
+  }
+
+  /** 续答失败前已结算整批结果。只接受原批次的完整重试，避免混批时一并消耗其他记录。 */
+  function claimStrictBatch(
+    results: readonly ToolResultInput[],
+    tracked: readonly RebuildMark[],
+    sessionId: string,
+    fingerprint: string,
+    signal: AbortSignal | undefined,
+  ): RebuildClaim {
+    const source = tracked[0]?.source
+    if (source?.strictIds === undefined) return { kind: 'ignored' }
+    if (tracked.some(mark => mark.source !== source)) return { kind: 'ignored' }
+    if (source.sessionId !== sessionId || source.keyFingerprint !== fingerprint || sourceAborted(source, signal)) {
+      return { kind: 'ignored' }
+    }
+    const present = new Set(results.map(result => result.id))
+    if (present.size !== results.length || present.size !== source.strictIds.size) return { kind: 'ignored' }
+    if ([...source.strictIds].some(id => !present.has(id) || rebuildMarks.get(id)?.source !== source)) {
+      return { kind: 'ignored' }
+    }
+    if (tracked.some(mark => mark.state !== 'open' || mark.source.recovering)) return { kind: 'ignored' }
+    const marks = new Set(tracked)
+    for (const mark of marks) {
+      mark.source.recovering = true
+      mark.state = 'claimed'
+    }
+    return { kind: 'claimed', marks, keptResultIds: source.strictIds, signal: source.signal }
+  }
+
+  /** MCP 超时或断连时可能只有部分结果已交回，需要保留历史中的同批结果。 */
+  function claimLooseBatch(
+    results: readonly ToolResultInput[],
+    echoedIds: ReadonlySet<string>,
+    sessionId: string,
+    fingerprint: string,
+    signal: AbortSignal | undefined,
+  ): RebuildClaim {
     const open = new Set<RebuildMark>()
     const keptResultIds = new Set<string>()
     let sawTracked = false
@@ -1286,7 +1375,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
         continue
       }
       sawTracked = true
-      if (mark.source.sessionId !== sessionId || mark.source.signal?.aborted === true) continue
+      if (mark.source.sessionId !== sessionId || sourceAborted(mark.source, signal)) continue
+      if (mark.source.keyFingerprint !== fingerprint) continue
       if (mark.state === 'open' && !mark.source.recovering) {
         open.add(mark)
         keptResultIds.add(id)
@@ -1303,7 +1393,8 @@ export function createCursorShim(options: CursorShimOptions): CursorShim {
       mark.source.recovering = true
       mark.state = 'claimed'
     }
-    return { kind: 'claimed', marks: open, keptResultIds }
+    const signals = new Set(Array.from(open, mark => mark.source.signal))
+    return { kind: 'claimed', marks: open, keptResultIds, signal: combineAbortSignals(...signals) }
   }
 
   function finishRebuildClaim(marks: ReadonlySet<RebuildMark>, succeeded: boolean): void {
@@ -1390,6 +1481,8 @@ interface RunUsage {
 interface RebuildSource {
   readonly sessionId: string
   readonly signal: AbortSignal | undefined
+  readonly keyFingerprint: string
+  readonly strictIds?: ReadonlySet<string>
   recovering: boolean
 }
 
@@ -1402,7 +1495,7 @@ interface RebuildMark {
 type RebuildClaim =
   | { kind: 'none' }
   | { kind: 'ignored' }
-  | { kind: 'claimed', marks: ReadonlySet<RebuildMark>, keptResultIds: ReadonlySet<string> }
+  | { kind: 'claimed', marks: ReadonlySet<RebuildMark>, keptResultIds: ReadonlySet<string>, signal: AbortSignal | undefined }
 
 interface StartingRun {
   done: Promise<void>
@@ -1488,7 +1581,8 @@ function settleMatching(
   imagesByCall: ReturnType<typeof continuationToolImagesByCall> | undefined,
   referenceNote: string,
   reminders: readonly string[],
-): void {
+): string[] {
+  const settled: string[] = []
   let notes = referenceNote === '' ? reminders : [referenceNote, ...reminders]
   for (const result of results) {
     const images = imagesByCall?.get(result.id)
@@ -1498,8 +1592,12 @@ function settleMatching(
     ]
     // 只随本批首个成功结算的结果附加一次，不改工具正文、失败状态或图片。
     for (const text of notes) parts.push({ type: 'text', text })
-    if (session.toolRun.settle(result.id, { parts, isError: result.isError })) notes = []
+    if (session.toolRun.settle(result.id, { parts, isError: result.isError })) {
+      notes = []
+      settled.push(result.id)
+    }
   }
+  return settled
 }
 
 function collectToolResults(messages: readonly TranscriptMessage[], supportsImages: boolean): ToolResultInput[] {
@@ -1564,6 +1662,26 @@ function releaseAttached(session: LiveRun): void {
   session.attached = undefined
   if (session.handingOff || res.destroyed || res.writableEnded) return
   finishCancelled(res)
+}
+
+function isRetryableContinuationFailure(failure: CursorChatFailure | undefined): boolean {
+  return failure?.kind === 'timeout' || failure?.kind === 'unknown'
+}
+
+function retainFailure(current: CursorChatFailure | undefined, next: CursorChatFailure): CursorChatFailure {
+  if (current !== undefined && current.kind !== 'unknown' && next.kind === 'unknown') return current
+  return next
+}
+
+function combineAbortSignals(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+  const active = signals.filter((signal): signal is AbortSignal => signal !== undefined)
+  if (active.length === 0) return undefined
+  if (active.length === 1) return active[0]
+  return AbortSignal.any(active)
+}
+
+function sourceAborted(source: RebuildSource, signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true || source.signal?.aborted === true
 }
 
 function writeIgnored(res: ServerResponse, modelId: string): void {

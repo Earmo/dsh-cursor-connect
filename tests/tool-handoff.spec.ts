@@ -5,7 +5,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { SDKCustomTool, SendOptions } from '@cursor/sdk'
 import { AttachmentId, ImageVariantId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
-import { createMessage, createToolResultMessage, ToolCallId, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
+import { createMessage, createToolResultMessage, ToolCallId, type GenerateOptions, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { withAbortSignal } from '../src/abortable.ts'
 import { createCursorAdapter } from '../src/adapter.ts'
@@ -3451,6 +3451,412 @@ describe('工具回交', () => {
     expect(textOf(frames(continued.body))).toBe('after-approval')
     expect(recorded.created).toBe(1)
   })
+
+  it.each([
+    { condition: '先前切换过身份', identityChanged: true, browserAuthentication: false, otherPending: false },
+    { condition: '账号登录', identityChanged: false, browserAuthentication: true, otherPending: false },
+    { condition: '另有挂起运行', identityChanged: false, browserAuthentication: false, otherPending: true },
+  ])('工具结果交回后续答在首帧前连接中断，$condition时用同一历史重建且不重复执行工具', async ({
+    identityChanged, browserAuthentication, otherPending,
+  }) => {
+    const searchTool = {
+      type: 'function',
+      function: { name: 'search', description: 'Search', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    }
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep('a.txt'),
+      ...otherPending ? [{ calls: [{ name: 'search', arguments: { q: 'x' } }], text: 'from-b' }] : [],
+      { text: 'rebuilt-after-stall' },
+    ], { browserAuthentication, identityChanged, sessionId: 'session-stall' })
+    let youngerCall: { id: string, function: { name: string, arguments: string } } | undefined
+    if (otherPending) {
+      const younger = await chat(shim, {
+        stream: true, model: 'default', tools: [searchTool], messages: [{ role: 'user', content: 'search' }],
+      }, 'session-other')
+      youngerCall = toolCall(frames(younger.body).filter(isRecord))
+    }
+    expect((await chat(shim, stallBody(messages), 'session-stall')).status).toBe(408)
+    // 工具响应和续答错误通过不同的回环连接送达，客户端读完的次序不固定。
+    await waitUntil(() => recorded.toolResults?.length === 1)
+    expect(recorded.toolResults?.[0]?.result.content?.[0]?.text).toBe('APPROVED_BODY')
+    const retried = await chat(shim, stallBody(messages), 'session-stall')
+    expect(textOf(frames(retried.body))).toBe('rebuilt-after-stall')
+    expect(recorded.prompts.at(-1) ?? '').toContain('APPROVED_BODY')
+    expect(recorded.toolResults).toHaveLength(1)
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-stall')).body))).toBe('')
+    expect(recorded.created).toBe(otherPending ? 3 : 2)
+    if (youngerCall !== undefined) {
+      const continued = await chat(shim, {
+        stream: true, model: 'default', tools: [searchTool],
+        messages: readMessages('search', youngerCall, 'BETA'),
+      }, 'session-other')
+      expect(textOf(frames(continued.body))).toBe('from-b')
+    }
+  })
+
+  it('进程内 mcp_execute_tool 回调遇到连接停滞，跨会话重放不能消耗原会话的重试', async () => {
+    const fixture = createSdkCallFixture([[
+      { kind: 'callback', name: 'dsh__mcp_execute_tool' },
+      { kind: 'message', message: {
+        type: 'status', agent_id: 'offline-agent', run_id: 'offline-run', status: 'ERROR', message: 'Connection stalled',
+      } },
+    ], [{ kind: 'message', message: {
+      type: 'assistant', agent_id: 'offline-agent', run_id: 'offline-retry',
+      message: { role: 'assistant', content: [{ type: 'text', text: '已恢复' }] },
+    } }]])
+    const shim = createCursorShim({
+      runtime: createCursorSdkRuntime(fixture.load),
+      resolveApiKey: async () => 'crsr_example_key',
+      contextTokens: () => 200_000,
+    })
+    opened.push(shim)
+    await shim.ready
+    shim.invalidateIdentity?.()
+    const tools = [{ type: 'function', function: { ...readTool.function, name: 'mcp_execute_tool' } }]
+    const body = { stream: true, model: 'default', tools }
+    const first = await chat(shim, { ...body, messages: [{ role: 'user', content: '调用工具' }] }, 'original')
+    const call = toolCall(frames(first.body).filter(isRecord))
+    const retry = { ...body, messages: readMessages('调用工具', call, '操作成功') }
+    expect((await chat(shim, retry, 'original')).status).toBe(408)
+    expect(textOf(frames((await chat(shim, retry, 'other')).body))).toBe('')
+    expect(fixture.sendCount).toBe(1)
+    expect(textOf(frames((await chat(shim, retry, 'original')).body))).toBe('已恢复')
+    expect(fixture.sendCount).toBe(2)
+    expect(fixture.replies).toEqual([{ content: [{ type: 'text', text: '操作成功' }], isError: false }])
+  })
+
+  it('实际适配器把续答首帧前的连接中断识别为超时，重试后不再得到空答复', async () => {
+    const { recorded, request, messages } = await openAdapterStall('adapter-stall', 'notes body', [
+      stallStep('notes.txt'),
+      { text: 'adapter-rebuilt' },
+    ])
+    const failed = await collectStream(request(messages))
+    expect(failed.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'TIMEOUT', status: 408, message: expect.stringContaining('request timeout') } },
+    })
+    const retried = await collectStream(request(messages))
+    expect(retried.some(chunk => chunk.type === 'text-delta' && chunk.text === 'adapter-rebuilt')).toBe(true)
+    expect(retried.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    expect(recorded.prompts.at(-1)).toContain('notes body')
+    expect(recorded.created).toBe(2)
+    expect(recorded.toolResults).toHaveLength(1)
+  })
+
+  it('续答首帧前失败后重建再次失败仍可重试，成功后不再认领', async () => {
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep(),
+      { failStream: true },
+      { text: 'retried-rebuild' },
+    ], { sessionId: 'session-retry' })
+    expect((await chat(shim, stallBody(messages), 'session-retry')).status).toBe(408)
+    expect((await chat(shim, stallBody(messages), 'session-retry')).status).toBe(502)
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-retry')).body))).toBe('retried-rebuild')
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-retry')).body))).toBe('')
+    expect(recorded.created).toBe(3)
+    expect(recorded.toolResults).toHaveLength(1)
+  })
+
+  it('续答首帧前失败后的重建进行中，重复提交不会启动第二个 agent', async () => {
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep(),
+      { holdCreate: true, text: 'first-rebuild' },
+    ], { sessionId: 'session-mutex' })
+    expect((await chat(shim, stallBody(messages), 'session-mutex')).status).toBe(408)
+    const pending = openChat(shim, stallBody(messages), 'session-mutex')
+    try {
+      await waitUntil(() => recorded.releaseCreate !== undefined)
+      expect(textOf(frames((await chat(shim, stallBody(messages), 'session-mutex')).body))).toBe('')
+      expect(recorded.created).toBe(2)
+    } finally {
+      recorded.releaseCreate?.()
+      await pending.done
+    }
+  })
+
+  it('续答已经写出正文后再失败，不会把同一批工具结果重新认领', async () => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], toolResults: [] }
+    const shim = await openShim(recorded, [{
+      calls: [{ name: 'read', arguments: { path: 'a.txt' } }],
+      text: 'partial answer',
+      waitError: { message: 'Connection stalled' },
+    }])
+    opened.push(shim)
+    shim.invalidateIdentity?.()
+    const first = await chat(shim, {
+      stream: true, model: 'default', tools: [readTool], messages: [{ role: 'user', content: 'read a' }],
+    }, 'session-visible')
+    const messages = readMessages('read a', toolCall(frames(first.body).filter(isRecord)), 'APPROVED_BODY')
+    const continued = await chat(shim, stallBody(messages), 'session-visible')
+    expect(textOf(frames(continued.body))).toBe('partial answer')
+    expect(finishReason(frames(continued.body).filter(isRecord))).toBe('408 request timeout')
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-visible')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+  })
+
+  it('续答首帧前失败后切换身份，迟到结果不进入新账号的提示词', async () => {
+    let key = 'crsr_test_old_key'
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep(),
+      { text: 'new-account' },
+    ], { sessionId: 'session-identity', apiKey: () => key, identityChanged: false, result: 'STALE_TOOL_TEXT' })
+    expect((await chat(shim, stallBody(messages), 'session-identity')).status).toBe(408)
+    key = 'crsr_test_new_key'
+    shim.invalidateIdentity?.()
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-identity')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+    expect(textOf(frames((await chat(shim, {
+      stream: true, model: 'default', messages: [{ role: 'user', content: 'new request' }],
+    }, 'session-identity')).body))).toBe('new-account')
+  })
+
+  it('并行工具在续答首帧前失败后，同一批结果只重建一次', async () => {
+    const { recorded, shim, calls, messages } = await openStalledTurn([
+      stallStep(['a.txt', 'b.txt']),
+      { text: 'rebuilt-parallel' },
+    ], { sessionId: 'session-parallel', results: ['FIRST_BODY', 'SECOND_BODY'], user: 'read both' })
+    expect(calls).toHaveLength(2)
+    expect((await chat(shim, stallBody(messages), 'session-parallel')).status).toBe(408)
+    const retried = await chat(shim, stallBody(messages), 'session-parallel')
+    expect(textOf(frames(retried.body))).toBe('rebuilt-parallel')
+    expect(recorded.prompts.at(-1) ?? '').toContain('FIRST_BODY')
+    expect(recorded.prompts.at(-1) ?? '').toContain('SECOND_BODY')
+    expect(recorded.created).toBe(2)
+  })
+
+  it('续答首帧前失败后宿主停止，迟到结果不会重建', async () => {
+    const { recorded, request, messages, turn } = await openAdapterStall('stop-stall', 'APPROVED_BODY', [
+      stallStep(),
+      { text: 'late-rebuild' },
+    ])
+    expect((await collectStream(request(messages))).at(-1)).toMatchObject({
+      type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT' } },
+    })
+    turn.abort()
+    // 新请求本身没有取消，必须由原回合的停止信号阻止恢复。
+    await collectStream(request(messages, new AbortController().signal))
+    expect(recorded.created).toBe(1)
+  })
+
+  it('并行调用只交回一项时，未结算编号不能单独取得恢复权', async () => {
+    const { recorded, shim, calls } = await openStalledTurn([
+      stallStep(['a.txt', 'b.txt']),
+      { text: 'late-rebuild' },
+    ], { sessionId: 'session-partial', user: 'read both', settle: false })
+    const settledCall = calls[0]
+    const pendingCall = calls[1]
+    if (settledCall === undefined || pendingCall === undefined) throw new Error('expected two MCP calls')
+    const history = readMessages('read both', calls, [])
+    expect((await chat(shim, stallBody([...history, { role: 'tool', tool_call_id: settledCall.id, content: 'FIRST_BODY' }]), 'session-partial')).status).toBe(408)
+    expect(textOf(frames((await chat(shim, stallBody([...history, { role: 'tool', tool_call_id: pendingCall.id, content: 'SECOND_BODY' }]), 'session-partial')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+  })
+
+  it('续答首帧前额度耗尽后，同一批工具结果不会按超时路径重建', async () => {
+    const { recorded, shim, messages } = await openStalledTurn([
+      { ...stallStep(), waitError: { status: 429, message: 'quota exceeded' } },
+      { text: 'late-rebuild' },
+    ], { sessionId: 'session-quota' })
+    expect((await chat(shim, stallBody(messages), 'session-quota')).status).toBe(429)
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-quota')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+  })
+
+  it('重建已经写出正文后再失败，不会再次开放同一批结果的恢复', async () => {
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep(),
+      { text: 'partial rebuild', waitError: { message: 'Connection stalled' } },
+      { text: 'late-rebuild' },
+    ], { sessionId: 'session-visible-rebuild' })
+    expect((await chat(shim, stallBody(messages), 'session-visible-rebuild')).status).toBe(408)
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-visible-rebuild')).body))).toBe('partial rebuild')
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-visible-rebuild')).body))).toBe('')
+    expect(recorded.created).toBe(2)
+  })
+
+  it('并行结果整批结算后，缺项或夹带陌生编号的重试不能拆开或混入重建', async () => {
+    const { recorded, shim, calls, messages } = await openStalledTurn([
+      stallStep(['a.txt', 'b.txt']),
+      { text: 'rebuilt-batch' },
+    ], { sessionId: 'session-batch', user: 'read both', results: ['FIRST_BODY', 'SECOND_BODY'] })
+    const callA = calls[0]
+    if (callA === undefined) throw new Error('expected two MCP calls')
+    expect((await chat(shim, stallBody(messages), 'session-batch')).status).toBe(408)
+    const history = messages.slice(0, 2)
+    expect(textOf(frames((await chat(shim, stallBody([...history, { role: 'tool', tool_call_id: callA.id, content: 'FIRST_BODY' }]), 'session-batch')).body))).toBe('')
+    expect(textOf(frames((await chat(shim, stallBody([
+      ...history,
+      { role: 'tool', tool_call_id: callA.id, content: 'FIRST_BODY' },
+      { role: 'tool', tool_call_id: 'call-stranger', content: 'STRANGER_BODY' },
+    ]), 'session-batch')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-batch')).body))).toBe('rebuilt-batch')
+    expect(recorded.created).toBe(2)
+  })
+
+  it('续答失败后 Key 已更换且未切换身份时，旧工具结果不进入新 Key 的重建', async () => {
+    let key = 'crsr_test_old_key'
+    const { recorded, shim, messages } = await openStalledTurn([
+      stallStep(),
+      { text: 'late-rebuild' },
+    ], { sessionId: 'session-key', apiKey: () => key, identityChanged: false, result: 'STALE_TOOL_TEXT' })
+    expect((await chat(shim, stallBody(messages), 'session-key')).status).toBe(408)
+    key = 'crsr_test_new_key'
+    expect(textOf(frames((await chat(shim, stallBody(messages), 'session-key')).body))).toBe('')
+    expect(recorded.created).toBe(1)
+    expect(recorded.keys).toEqual(['crsr_test_old_key'])
+  })
+
+  it('原回合在重建创建期间停止后，不再发送旧工具结果', async () => {
+    const { recorded, request, messages, turn } = await openAdapterStall('stop-create', 'APPROVED_BODY', [
+      stallStep(),
+      { holdCreate: true, text: 'late-rebuild' },
+    ])
+    expect((await collectStream(request(messages))).at(-1)).toMatchObject({
+      type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT' } },
+    })
+    const rebuilding = collectStream(request(messages, new AbortController().signal))
+    try {
+      await waitUntil(() => recorded.releaseCreate !== undefined)
+      turn.abort()
+      recorded.releaseCreate?.()
+      await rebuilding
+    } finally {
+      recorded.releaseCreate?.()
+    }
+    expect(recorded.prompts).toHaveLength(1)
+  })
+
+  it.each([
+    { order: '先 A 后 B', first: 'A', second: 'B' },
+    { order: '先 B 后 A', first: 'B', second: 'A' },
+  ])('同一会话两条独立停滞批次被混合提交后仍可分别重试（$order）', async ({ first, second }) => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], toolResults: [] }
+    const shim = await openShim(recorded, [stallStep('a.txt'), stallStep('b.txt'), { text: 'rebuilt-first' }, { text: 'rebuilt-second' }])
+    opened.push(shim)
+    shim.invalidateIdentity?.()
+    const [turnA] = await issueAndStall(shim, recorded, 'session-mix', 'read a')
+    if (turnA === undefined) throw new Error('missing stalled call')
+    const messagesA = readMessages('read a', turnA, 'BODY_A')
+    expect((await chat(shim, stallBody(messagesA), 'session-mix')).status).toBe(408)
+    const [turnB] = await issueAndStall(shim, recorded, 'session-mix', 'read b')
+    if (turnB === undefined) throw new Error('missing stalled call')
+    const messagesB = readMessages('read b', turnB, 'BODY_B')
+    expect((await chat(shim, stallBody(messagesB), 'session-mix')).status).toBe(408)
+    const mixed = [
+      { role: 'user', content: 'read a' },
+      { role: 'assistant', tool_calls: [turnA, turnB].map(call => ({ id: call.id, type: 'function', function: call.function })) },
+      { role: 'tool', tool_call_id: turnA.id, content: 'BODY_A' },
+      { role: 'tool', tool_call_id: turnB.id, content: 'BODY_B' },
+    ]
+    expect(textOf(frames((await chat(shim, stallBody(mixed), 'session-mix')).body))).toBe('')
+    expect(recorded.created).toBe(2)
+    const retries = { A: { messages: messagesA, body: 'BODY_A' }, B: { messages: messagesB, body: 'BODY_B' } }
+    const firstRetry = first === 'A' ? retries.A : retries.B
+    const secondRetry = second === 'A' ? retries.A : retries.B
+    expect(textOf(frames((await chat(shim, stallBody(firstRetry.messages), 'session-mix')).body))).toBe('rebuilt-first')
+    expect(recorded.prompts.at(-1) ?? '').toContain(firstRetry.body)
+    expect(textOf(frames((await chat(shim, stallBody(secondRetry.messages), 'session-mix')).body))).toBe('rebuilt-second')
+    expect(recorded.prompts.at(-1) ?? '').toContain(secondRetry.body)
+    expect(recorded.created).toBe(4)
+  })
+
+  function stallStep(path: string | readonly string[] = 'a.txt'): PlanStep {
+    const paths = typeof path === 'string' ? [path] : path
+    return {
+      calls: paths.map(item => ({ name: 'read', arguments: { path: item } })),
+      stallWhilePending: true,
+      waitError: { message: 'Connection stalled' },
+    }
+  }
+
+  function stallBody(messages: readonly unknown[]) {
+    return { stream: true, model: 'default', tools: [readTool], messages }
+  }
+
+  function readMessages(
+    user: string,
+    calls: { id: string, function: { name: string, arguments: string } } | readonly { id: string, function: { name: string, arguments: string } }[],
+    results: string | readonly string[],
+  ) {
+    const list = Array.isArray(calls) ? calls : [calls]
+    const bodies = typeof results === 'string' ? [results] : results
+    return [
+      { role: 'user', content: user },
+      { role: 'assistant', tool_calls: list.map(call => ({ id: call.id, type: 'function', function: call.function })) },
+      ...list.flatMap((call, index) => bodies[index] === undefined ? [] : [{ role: 'tool', tool_call_id: call.id, content: bodies[index] }]),
+    ]
+  }
+
+  async function issueAndStall(
+    shim: CursorShim,
+    recorded: Recorded,
+    sessionId: string,
+    user: string,
+  ) {
+    const first = await chat(shim, {
+      stream: true, model: 'default', tools: [readTool], messages: [{ role: 'user', content: user }],
+    }, sessionId)
+    const calls = toolCalls(frames(first.body).filter(isRecord))
+    await stallPendingRun(recorded)
+    return calls
+  }
+
+  async function openStalledTurn(
+    steps: readonly PlanStep[],
+    options: {
+      sessionId: string
+      user?: string
+      result?: string
+      results?: readonly string[]
+      settle?: boolean
+      identityChanged?: boolean
+      browserAuthentication?: boolean
+      apiKey?: () => string
+    },
+  ) {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], toolResults: [], keys: [] }
+    const shim = await openShim(recorded, steps, {
+      ...options.browserAuthentication === true ? { browserAuthentication: true } : {},
+      ...options.apiKey === undefined ? {} : { apiKey: options.apiKey },
+    })
+    opened.push(shim)
+    if (options.identityChanged !== false) shim.invalidateIdentity?.()
+    const user = options.user ?? 'read a'
+    const calls = await issueAndStall(shim, recorded, options.sessionId, user)
+    const results = options.results ?? [options.result ?? 'APPROVED_BODY']
+    const messages = options.settle === false ? readMessages(user, calls, []) : readMessages(user, calls, results)
+    return { recorded, shim, calls, messages }
+  }
+
+  async function openAdapterStall(sessionId: string, result: string, steps: readonly PlanStep[]) {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0, listed: [], toolResults: [] }
+    const shim = await openShim(recorded, steps)
+    opened.push(shim)
+    const adapter = createCursorAdapter({ shim, models: () => [{ id: 'default', name: 'Default', contextTokens: 200_000 }] })
+    const turn = new AbortController()
+    const base = {
+      provider: 'cursor', model: 'default', tools: [readTool.function],
+      sessionId: brandString<Branded<'SessionId'>>(sessionId),
+    }
+    const user = createMessage({ role: 'user', content: [{ type: 'text', text: 'read a' }], source: { kind: 'user' } })
+    const first = await collectStream(adapter.stream({ ...base, signal: turn.signal, messages: [user] }))
+    const [call] = first.flatMap(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call' ? [chunk.block] : [])
+    if (call === undefined) throw new Error('missing tool call')
+    await stallPendingRun(recorded)
+    const assistant = createMessage({
+      role: 'assistant', content: [call], source: { kind: 'model', provider: 'cursor', model: 'default' },
+    })
+    const tool = createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: result }], isError: false })
+    return {
+      recorded,
+      turn,
+      messages: [user, assistant, tool],
+      request: (messages: GenerateOptions['messages'], signal = turn.signal) => adapter.stream({
+        ...base, signal, messages,
+      }),
+    }
+  }
 })
 
 interface Recorded {
@@ -3471,6 +3877,8 @@ interface Recorded {
   releaseCreate?: () => void
   releaseSend?: () => void
   releaseSummary?: () => void
+  releaseStall?: (() => void) | undefined
+  stalled?: boolean
   images?: Array<{ data?: string, mimeType?: string }>
 }
 
@@ -3517,7 +3925,9 @@ interface PlanStep extends PlannedToolBatch {
   /** 流正常结束时 wait 返回的状态。cancelled 不能当成成功重建。 */
   endStatus?: string
   /** 流结束后 wait 返回的认证或其它错误。用来观察续答是否还能把答案写回当前响应。 */
-  waitError?: { status: number, name?: string, message?: string }
+  waitError?: { status?: number, name?: string, code?: string, message?: string }
+  /** 工具已挂起、结果尚未交回时发出连接中断。测试放行后才让流失败。 */
+  stallWhilePending?: boolean
   /** 工具已经交回、结果还没到时，流里再发出压缩摘要。 */
   summaryWhilePending?: boolean
   fallback?: boolean
@@ -3528,6 +3938,7 @@ function openShim(
   steps: readonly PlanStep[],
   options?: {
     apiKey?: () => string | Promise<string>
+    browserAuthentication?: boolean
     toolBatchWindowMs?: number
     pendingTimeoutMs?: number
     timeoutClock?: TimeoutClock
@@ -3543,6 +3954,7 @@ function openShim(
 ): Promise<CursorShim> {
   const shim = createCursorShim({
     resolveApiKey: async () => options?.apiKey === undefined ? 'crsr_test_key' : options.apiKey(),
+    ...options?.browserAuthentication === true ? { browserAuthentication: () => true } : {},
     runtime: plannedRuntime(recorded, steps),
     contextTokens: () => 200_000,
     ...options?.onRebuild === undefined ? {} : { onRebuild: options.onRebuild },
@@ -3649,6 +4061,16 @@ function plannedRuntime(recorded: Recorded, steps: readonly PlanStep[]): CursorC
                 }
                 if (batch.calls === undefined || batch.calls.length === 0) continue
                 try {
+                  if (step.stallWhilePending === true) {
+                    // 故障发生时回调仍在等待 DSH，未交回的并行调用会随运行取消。
+                    void callTools(endpoint, batch.calls, recorded).catch(() => undefined)
+                    await new Promise<void>(resolve => {
+                      recorded.releaseStall = resolve
+                    })
+                    recorded.stalled = true
+                    yield { type: 'status', status: 'ERROR', message: 'Connection stalled' }
+                    return
+                  }
                   const results = await callTools(endpoint, batch.calls, recorded)
                   if (aborted) return
                   echoed = results.join('|')
@@ -3682,8 +4104,9 @@ function plannedRuntime(recorded: Recorded, steps: readonly PlanStep[]): CursorC
               if (step.waitError !== undefined) {
                 return {
                   status: 'error',
-                  errorStatus: step.waitError.status,
+                  ...step.waitError.status === undefined ? {} : { errorStatus: step.waitError.status },
                   ...step.waitError.name === undefined ? {} : { errorName: step.waitError.name },
+                  ...step.waitError.code === undefined ? {} : { errorCode: step.waitError.code },
                   errorMessage: step.waitError.message ?? '',
                   ...usage,
                 }
@@ -3937,6 +4360,15 @@ async function waitUntil(ready: () => boolean): Promise<void> {
     if (Date.now() - started > 2000) throw new Error('timed out')
     await new Promise(resolve => setTimeout(resolve, 10))
   }
+}
+
+async function stallPendingRun(recorded: Recorded): Promise<void> {
+  recorded.stalled = false
+  await waitUntil(() => recorded.releaseStall !== undefined)
+  const release = recorded.releaseStall
+  delete recorded.releaseStall
+  release?.()
+  await waitUntil(() => recorded.stalled === true)
 }
 
 function finishReason(events: readonly Record<string, unknown>[]): string | null {

@@ -14,6 +14,8 @@ interface Script {
   wait?: CursorRunResult
   fail?: unknown
   hang?: boolean
+  streamThrow?: unknown
+  waitThrow?: unknown
 }
 
 interface Recorded {
@@ -43,6 +45,7 @@ function scriptedRuntime(script: Script, recorded: Recorded): CursorChatRuntime 
           const run: CursorRunHandle = {
             async *stream() {
               for (const event of script.events ?? []) yield event
+              if (script.streamThrow !== undefined) throw script.streamThrow
               if (script.hang === true) await gate
             },
             async cancel() {
@@ -50,6 +53,7 @@ function scriptedRuntime(script: Script, recorded: Recorded): CursorChatRuntime 
               release()
             },
             async wait() {
+              if (script.waitThrow !== undefined) throw script.waitThrow
               return script.wait ?? { status: 'finished' }
             },
           }
@@ -509,6 +513,8 @@ describe('回环对话端点', () => {
       { fail: { code: 'ETIMEDOUT', message: 'socket hung up at /Users/someone/key' }, status: 408, text: 'request timeout' },
       { fail: { message: 'not logged in' }, status: 401, text: 'invalid api key' },
       { fail: { message: 'usage limits exceeded' }, status: 429, text: 'quota exceeded' },
+      { fail: { code: 'connection_stalled', message: 'Connection stalled at /Users/someone/key' }, status: 408, text: 'request timeout' },
+      { fail: { message: '[connection_stalled] Connection stalled' }, status: 408, text: 'request timeout' },
     ]
     for (const item of cases) {
       const local: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0 }
@@ -633,6 +639,55 @@ describe('回环对话端点', () => {
     })
     expect(response.status).toBe(502)
     expect(JSON.parse(response.body).error.code).toBe('upstream_error')
+  })
+
+  it.each<{ stage: string, script: Script }>([
+    {
+      stage: '独立错误码',
+      script: { wait: { status: 'error', errorCode: 'connection_stalled' } },
+    },
+    {
+      stage: '流状态失败',
+      script: { events: [{ type: 'status', status: 'ERROR', message: 'Connection stalled' }] },
+    },
+    {
+      stage: '带前缀的运行错误',
+      script: { wait: { status: 'error', errorMessage: '[connection_stalled] Connection stalled' } },
+    },
+  ])('连接中断在$stage时返回超时且不泄露原文', async ({ script }) => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0 }
+    const shim = await openShim(script, recorded)
+    opened.push(shim)
+    const response = await chat(shim, {
+      stream: true,
+      model: 'default',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(response.status).toBe(408)
+    expect(JSON.parse(response.body)).toEqual({
+      error: { message: 'request timeout', code: 'timeout', type: 'cursor_error' },
+    })
+    expect(response.body).not.toContain('someone')
+    expect(response.body).not.toContain('Connection stalled')
+    expect(response.body).not.toContain('connection_stalled')
+  })
+
+  it.each([
+    { stage: '随后流抛出通用异常', script: { events: [{ type: 'status', status: 'ERROR', message: 'Connection stalled' }], streamThrow: new Error('upstream failed') } },
+    { stage: '随后 wait 抛出通用异常', script: { events: [{ type: 'status', status: 'ERROR', message: 'Connection stalled' }], waitThrow: new Error('cursor run failed') } },
+  ] as const)('连接中断$stage后仍保持超时分类', async ({ script }) => {
+    const recorded: Recorded = { prompts: [], cancels: 0, created: 0, closed: 0 }
+    const shim = await openShim(script, recorded)
+    opened.push(shim)
+    const response = await chat(shim, {
+      stream: true,
+      model: 'default',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+    expect(response.status).toBe(408)
+    expect(JSON.parse(response.body)).toEqual({
+      error: { message: 'request timeout', code: 'timeout', type: 'cursor_error' },
+    })
   })
 
   it('流已经开始后的失败把状态码写进 finish_reason', async () => {
